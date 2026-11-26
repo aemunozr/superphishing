@@ -103,19 +103,60 @@ def purge_missing_cases(db_path: str | Path, apply: bool = False, base: Path | N
             "purged": len(missing) if apply else 0, "cases": missing}
 
 
+def relink_moved_cases(db_path: str | Path, search_root: Path, apply: bool = False,
+                       base: Path | None = None) -> dict[str, Any]:
+    """Reasocia los casos cuya carpeta ya no existe con una carpeta de igual case_id bajo search_root.
+
+    Sirve tras mover o renombrar expedientes a mano. Solo actualiza case_path en el índice; no toca
+    los expedientes. Un case_id con varias coincidencias se informa como ambiguo y no se cambia.
+    """
+    missing = find_missing_cases(db_path, base)
+    search_root = Path(search_root).resolve()
+    wanted = {row["case_id"] for row in missing}
+    found: dict[str, list[Path]] = {}
+    if wanted:
+        for path in search_root.rglob("CASE-*"):
+            if path.is_dir() and path.name in wanted:
+                found.setdefault(path.name, []).append(path.resolve())
+    relinked, ambiguous, not_found = [], [], []
+    for row in missing:
+        matches = found.get(row["case_id"], [])
+        if len(matches) == 1:
+            relinked.append({"case_id": row["case_id"], "from": row["case_path"], "to": str(matches[0])})
+        elif matches:
+            ambiguous.append({"case_id": row["case_id"], "candidates": [str(m) for m in matches]})
+        else:
+            not_found.append({"case_id": row["case_id"], "case_path": row["case_path"]})
+    if apply and relinked:
+        with db_session(db_path) as con:
+            con.executemany("UPDATE cases SET case_path=? WHERE case_id=?",
+                            [(item["to"], item["case_id"]) for item in relinked])
+    return {"mode": "apply" if apply else "dry_run", "search_root": str(search_root),
+            "missing": len(missing), "relinked": len(relinked), "ambiguous": len(ambiguous),
+            "not_found": len(not_found), "changes": relinked, "ambiguous_cases": ambiguous,
+            "not_found_cases": not_found}
+
+
 def main() -> int:
     import argparse
     parser = argparse.ArgumentParser(description="Mantenimiento del índice SQLite de expedientes.")
     parser.add_argument("--db", type=Path, default=Path("storage/cases.db"))
-    parser.add_argument("--purge-missing", action="store_true",
-                        help="Lista los casos indexados cuya carpeta ya no existe")
-    parser.add_argument("--apply", action="store_true", help="Con --purge-missing, borra esas filas del índice")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--purge-missing", action="store_true",
+                       help="Lista los casos indexados cuya carpeta ya no existe")
+    group.add_argument("--relink", type=Path, metavar="RUTA",
+                       help="Busca bajo RUTA las carpetas de los casos movidos (mismo case_id) y actualiza su ruta")
+    parser.add_argument("--apply", action="store_true", help="Aplica el cambio; sin esta opción solo lista")
     args = parser.parse_args()
-    if not args.purge_missing:
-        parser.error("Indica una operación: --purge-missing")
     if not args.db.exists():
         parser.error(f"No existe la base: {args.db}")
-    print(json.dumps(purge_missing_cases(args.db, args.apply), ensure_ascii=False, indent=2))
+    if args.relink is not None:
+        if not args.relink.is_dir():
+            parser.error(f"No existe la carpeta {args.relink}")
+        result = relink_moved_cases(args.db, args.relink, args.apply)
+    else:
+        result = purge_missing_cases(args.db, args.apply)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
