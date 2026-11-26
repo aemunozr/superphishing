@@ -210,6 +210,8 @@ python3 -m venv .venv
 
 `engine/graph_import.py` sondea el buzón y crea un expediente por cada adjunto `.msg` (el correo contenedor solo aporta metadatos del reporte). Es incremental: guarda un checkpoint en `storage/cases.db`, omite contenedores ya procesados y reintenta hasta 3 veces los que fallan.
 
+Los cortes de red sin respuesta HTTP (reset de conexión como `WinError 10054`, errores de TLS, timeouts) se reintentan 3 veces por petición, con esperas de 2, 4 y 8 s. Si persisten, el correo queda en `retry` y la pasada sigue con el resto. Si falla la propia paginación del buzón, el resumen se imprime igual con la clave `aborted`, el checkpoint no avanza y el comando termina con código 1; relanzarlo retoma lo que falte.
+
 Las credenciales `GRAPH_*` se toman del entorno o, con `--env-file`, de un archivo `KEY=VALUE` (por ejemplo el `.env` local, ignorado por git). Del archivo solo se cargan variables `GRAPH_*`, `REMNUX_STAGE_*` y `WEBDAV_*` (estas dos para enviar adjuntos de riesgo a REMnux durante la ingesta). Nunca pisan las ya definidas en el entorno y no se imprimen sus valores. `revision.py` admite la misma opción.
 
 ```bash

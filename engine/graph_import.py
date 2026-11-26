@@ -15,6 +15,7 @@ Application Access Policy / RBAC for Applications).
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -39,6 +40,10 @@ REQUIRED_ENV = ("GRAPH_TENANT_ID", "GRAPH_CLIENT_ID", "GRAPH_CLIENT_SECRET", "GR
 HTTP_TIMEOUT = 60
 MAX_RETRIES = 4
 MAX_CONTAINER_ATTEMPTS = 3
+# Errores de red sin respuesta HTTP (reset de conexión, TLS, timeout): reintentos con espera creciente.
+NETWORK_RETRIES = 3
+NETWORK_BACKOFF = (2, 4, 8)
+NETWORK_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException)
 
 # Firma del transporte HTTP: (method, url, headers, body) -> (status, headers, bytes)
 Transport = Callable[[str, str, Dict, Optional[bytes]], Tuple[int, Dict, bytes]]
@@ -59,13 +64,28 @@ def urllib_transport(method: str, url: str, headers: dict, body: bytes | None) -
 
 class GraphClient:
     def __init__(self, tenant: str, client_id: str, client_secret: str,
-                 transport: Transport = urllib_transport):
+                 transport: Transport = urllib_transport, sleep: Callable[[float], None] = time.sleep):
         self._tenant = tenant
         self._client_id = client_id
         self._client_secret = client_secret
         self._transport = transport
+        self._sleep = sleep
         self._token: str | None = None
         self._token_expiry = 0.0
+
+    def _send(self, method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, dict, bytes]:
+        """Llama al transporte reintentando errores de red; al agotarlos lanza GraphError (sin query ni cabeceras)."""
+        target = url.split("?")[0]
+        for attempt in range(NETWORK_RETRIES + 1):
+            try:
+                return self._transport(method, url, headers, body)
+            except NETWORK_ERRORS as exc:
+                reason = getattr(exc, "reason", exc)
+                if attempt >= NETWORK_RETRIES:
+                    raise GraphError(f"Error de red contra {target} tras {NETWORK_RETRIES + 1} intentos: "
+                                     f"{type(reason).__name__}: {str(reason)[:200]}") from None
+                self._sleep(NETWORK_BACKOFF[min(attempt, len(NETWORK_BACKOFF) - 1)])
+        raise GraphError(f"Reintentos de red agotados contra {target}.")
 
     def _get_token(self) -> str:
         if self._token and time.time() < self._token_expiry - 60:
@@ -77,7 +97,7 @@ class GraphClient:
             "client_secret": self._client_secret,
             "scope": "https://graph.microsoft.com/.default",
         }).encode()
-        status, _, data = self._transport("POST", url, {"Content-Type": "application/x-www-form-urlencoded"}, body)
+        status, _, data = self._send("POST", url, {"Content-Type": "application/x-www-form-urlencoded"}, body)
         if status != 200:
             # No se incluye el cuerpo completo para no reflejar datos sensibles.
             raise GraphError(f"Fallo de autenticación en Graph (HTTP {status}).")
@@ -91,12 +111,12 @@ class GraphClient:
             raise GraphError("URL fuera de Microsoft Graph rechazada.")
         for attempt in range(MAX_RETRIES + 1):
             headers = {"Authorization": f"Bearer {self._get_token()}", "Accept": accept}
-            status, response_headers, data = self._transport("GET", url, headers, None)
+            status, response_headers, data = self._send("GET", url, headers, None)
             if status == 200:
                 return data
             if status in (429, 503, 504) and attempt < MAX_RETRIES:
                 retry_after = response_headers.get("Retry-After") or response_headers.get("retry-after") or "5"
-                time.sleep(min(int(retry_after) if str(retry_after).isdigit() else 5, 60))
+                self._sleep(min(int(retry_after) if str(retry_after).isdigit() else 5, 60))
                 continue
             if status == 401 and attempt == 0:
                 self._token = None
@@ -309,26 +329,33 @@ def poll(client: GraphClient, mailbox: str, folder: str, staging: Path, output: 
     else:
         since = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
 
-    results, newest_ok, oldest_retry = [], None, None
-    for message in client.paged(messages_url(mailbox, folder, format_utc(since), top)):
-        message_id = message.get("id")
-        received = message.get("receivedDateTime")
-        known = get_container(db_path, source, message_id)
-        if known and known["status"] in ("done", "failed"):
+    results, newest_ok, oldest_retry, aborted = [], None, None, None
+    try:
+        for message in client.paged(messages_url(mailbox, folder, format_utc(since), top)):
+            message_id = message.get("id")
+            received = message.get("receivedDateTime")
+            known = get_container(db_path, source, message_id)
+            if known and known["status"] in ("done", "failed"):
+                if received and (newest_ok is None or parse_utc(received) > newest_ok):
+                    newest_ok = parse_utc(received)
+                continue
+            rows, state = handle_container(client, mailbox, source, message, known, staging, output, db_path)
+            results.extend(rows)
+            if state == "retry":
+                if received and (oldest_retry is None or parse_utc(received) < oldest_retry):
+                    oldest_retry = parse_utc(received)
+                continue
             if received and (newest_ok is None or parse_utc(received) > newest_ok):
                 newest_ok = parse_utc(received)
-            continue
-        rows, state = handle_container(client, mailbox, source, message, known, staging, output, db_path)
-        results.extend(rows)
-        if state == "retry":
-            if received and (oldest_retry is None or parse_utc(received) < oldest_retry):
-                oldest_retry = parse_utc(received)
-            continue
-        if received and (newest_ok is None or parse_utc(received) > newest_ok):
-            newest_ok = parse_utc(received)
+    except GraphError as exc:
+        # Fallo persistente al paginar el buzón: se conserva lo procesado y NO se mueve el checkpoint,
+        # porque quedan correos sin recorrer. La siguiente pasada los retoma; los hechos se omiten por id.
+        aborted = str(exc)
 
     # El checkpoint nunca avanza más allá de un contenedor pendiente de reintento.
-    if oldest_retry is not None:
+    if aborted:
+        pass
+    elif oldest_retry is not None:
         set_checkpoint(db_path, source, format_utc(oldest_retry))
     elif newest_ok is not None:
         set_checkpoint(db_path, source, format_utc(newest_ok))
@@ -338,8 +365,11 @@ def poll(client: GraphClient, mailbox: str, folder: str, staging: Path, output: 
     counts: dict = {}
     for row in results:
         counts[row["status"]] = counts.get(row["status"], 0) + 1
-    return {"mailbox": mailbox, "folder": folder, "since_utc": format_utc(since),
-            "checkpoint_utc": get_checkpoint(db_path, source), "counts": counts, "results": results}
+    summary = {"mailbox": mailbox, "folder": folder, "since_utc": format_utc(since),
+               "checkpoint_utc": get_checkpoint(db_path, source), "counts": counts, "results": results}
+    if aborted:
+        summary["aborted"] = aborted
+    return summary
 
 
 def load_env_file(path: Path, environ=os.environ, prefixes: tuple = ("GRAPH_",)) -> list[str]:
@@ -421,7 +451,9 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 1 if summary["counts"].get("error") else 0
+    if summary.get("aborted"):
+        print(f"AVISO: pasada interrumpida, se reintentará en la siguiente: {summary['aborted']}", file=sys.stderr)
+    return 1 if summary["counts"].get("error") or summary.get("aborted") else 0
 
 
 if __name__ == "__main__":
