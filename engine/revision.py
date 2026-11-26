@@ -90,29 +90,41 @@ def review(client: GraphClient, mailbox: str, folder: str, staging: Path, output
     init_poll_state(db_path)
     results = []
     url = messages_url(mailbox, folder, format_utc(start_utc), top, until=format_utc(end_utc))
-    for message in client.paged(url):
-        known = get_container(db_path, source, message.get("id"))
-        container = container_metadata(message)
-        if dry_run:
-            results.append({**container, "estado_previo": known["status"] if known else None,
-                            "adjuntos": list_msg_attachments(client, mailbox, message)})
-            continue
-        if known and known["status"] in ("done", "failed") and not reprocess:
-            results.append({"container": message.get("id"), "received_utc": container["received_utc"],
-                            "status": "skipped_already_processed", "estado_previo": known["status"]})
-            continue
-        # Con --reprocesar se reinician los intentos; los MSG ya ingestados siguen deduplicados por hash.
-        rows, _ = handle_container(client, mailbox, source, message, None if reprocess else known,
-                                   staging, output, db_path)
-        results.extend({**row, "received_utc": container["received_utc"]} for row in rows)
+    aborted = None
+    try:
+        for message in client.paged(url):
+            known = get_container(db_path, source, message.get("id"))
+            container = container_metadata(message)
+            if dry_run:
+                try:
+                    adjuntos = list_msg_attachments(client, mailbox, message)
+                except GraphError as exc:
+                    adjuntos = {"error": str(exc)}   # un correo ilegible no detiene el listado
+                results.append({**container, "estado_previo": known["status"] if known else None,
+                                "adjuntos": adjuntos})
+                continue
+            if known and known["status"] in ("done", "failed") and not reprocess:
+                results.append({"container": message.get("id"), "received_utc": container["received_utc"],
+                                "status": "skipped_already_processed", "estado_previo": known["status"]})
+                continue
+            # Con --reprocesar se reinician los intentos; los MSG ya ingestados siguen deduplicados por hash.
+            rows, _ = handle_container(client, mailbox, source, message, None if reprocess else known,
+                                       staging, output, db_path)
+            results.extend({**row, "received_utc": container["received_utc"]} for row in rows)
+    except GraphError as exc:
+        # Fallo persistente al paginar: se devuelve lo procesado; relanzar retoma lo que falte.
+        aborted = str(exc)
 
     counts: dict = {}
     for row in results:
         key = "listed" if dry_run else row["status"]
         counts[key] = counts.get(key, 0) + 1
-    return {"mailbox": mailbox, "folder": folder, "desde_utc": format_utc(start_utc),
-            "hasta_utc": format_utc(end_utc), "modo": "listar" if dry_run else "importar",
-            "counts": counts, "results": results}
+    summary = {"mailbox": mailbox, "folder": folder, "desde_utc": format_utc(start_utc),
+               "hasta_utc": format_utc(end_utc), "modo": "listar" if dry_run else "importar",
+               "counts": counts, "results": results}
+    if aborted:
+        summary["aborted"] = aborted
+    return summary
 
 
 def main() -> int:
@@ -174,7 +186,10 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 1 if summary["counts"].get("error") else 0
+    if summary.get("aborted"):
+        print(f"AVISO: revisión interrumpida; relanza el mismo comando para completar: {summary['aborted']}",
+              file=sys.stderr)
+    return 1 if summary["counts"].get("error") or summary.get("aborted") else 0
 
 
 if __name__ == "__main__":
