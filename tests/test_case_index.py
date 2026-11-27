@@ -80,6 +80,42 @@ class CaseIndexTests(unittest.TestCase):
         self.assertEqual(common, {"ms.com"})       # 12 casos > límite mínimo de 10
         self.assertTrue(all(e["group"].startswith("S:") for e in entries))
 
+    def test_lote_slices_flat_list_and_pending_filter(self):
+        import contextlib
+        import io
+        for n in range(3):
+            make_case(self.root, f"CASE-{n}", f"u{n}@s{n}.com", f"Asunto {n}", [f"h{n}.evil{n}.net"])
+        done = next(self.root.rglob("CASE-0")) / "analysis"
+        done.mkdir()
+        (done / "state.json").write_text(json.dumps({"verdict": "spam"}), encoding="utf-8")
+
+        def run(*args):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                case_index.main([str(self.root), "--solo-pendientes", *args])
+            return buf.getvalue().splitlines()
+
+        first = run("--lote", "1", "--tamano", "1")
+        second = run("--lote", "2", "--tamano", "1")
+        self.assertEqual(first[0], "Lote 1: 1 de 2 casos (tamaño 1)")
+        self.assertEqual(len(first), 2)
+        self.assertNotIn("CASE-0", first[1] + second[1])
+        self.assertNotEqual(first[1].split(" | ")[0], second[1].split(" | ")[0])
+        self.assertEqual(run("--lote", "3", "--tamano", "1"), ["Lote 3: 0 de 2 casos (tamaño 1)"])
+
+    def test_solo_fallidos_lists_cases_with_failed_stages(self):
+        make_case(self.root, "CASE-OK", "a@x.com", "A", ["k.evil.net"])
+        bad = make_case(self.root, "CASE-BAD", "b@y.com", "B", ["z.evil.net"])
+        (bad / "analysis").mkdir()
+        (bad / "analysis" / "state.json").write_text(json.dumps({
+            "verdict": "phishing", "stages": {"url_analysis": {"status": "failed"},
+                                              "triage": {"status": "completed"}}}), encoding="utf-8")
+        out = self.root / "o" / "f.txt"
+        self.assertEqual(case_index.main([str(self.root), "--solo-fallidos", "--output", str(out)]), 0)
+        lines = out.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "Casos con etapas failed: 1 de 2")
+        self.assertTrue(lines[1].startswith("CASE-BAD | phishing | url_analysis"))
+
     def test_cli_is_read_only(self):
         make_case(self.root, "CASE-1", "a@x.com", "Hola", ["k.evil.net"])
         before = {p: p.read_bytes() for p in self.root.rglob("*.json")}

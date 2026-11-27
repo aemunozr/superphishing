@@ -82,7 +82,11 @@ def load_entry(case_dir: Path) -> dict:
     attachments = [f"{a.get('original_name', '?')}#{str(a.get('sha256', ''))[:8]}"
                    for a in atts if isinstance(a, dict)]
     scan = summary.get("static_scan") or {}
+    state_stages = (_read_json(case_dir / "analysis" / "state.json", {}).get("stages") or {})
+    failed_stages = sorted(name for name, st in state_stages.items()
+                           if isinstance(st, dict) and st.get("status") == "failed")
     return {
+        "failed_stages": failed_stages,
         "case_id": summary.get("case_id") or case_dir.name,
         "date": str(summary.get("date", ""))[:16],
         "sender": " ".join(str(summary.get("sender", "")).split()),
@@ -170,6 +174,16 @@ def main(argv=None) -> int:
     parser.add_argument("--agrupar", choices=["auto", "remitente", "asunto", "host"], default="auto")
     parser.add_argument("--umbral-comun", type=float, default=0.05,
                         help="Fracción de casos sobre la que un dominio se considera común (0.05)")
+    parser.add_argument("--solo-pendientes", action="store_true",
+                        help="Excluye los casos que ya tienen veredicto (state.json distinto de pending)")
+    parser.add_argument("--lote", type=int, metavar="N",
+                        help="Imprime solo el lote N (1 = primero) de la lista plana de casos, en el orden de grupos")
+    parser.add_argument("--tamano", type=int, default=15, help="Casos por lote con --lote (15)")
+    parser.add_argument("--volcar-lotes", type=Path, metavar="DIR",
+                        help="Escribe en DIR los primeros --n-lotes lotes como lote-NN.txt (reemplaza a --lote)")
+    parser.add_argument("--n-lotes", type=int, default=5, help="Cantidad de lotes con --volcar-lotes (5)")
+    parser.add_argument("--solo-fallidos", action="store_true",
+                        help="Lista solo los casos con alguna etapa en 'failed' (caso | veredicto | etapas)")
     parser.add_argument("--solo-grupos", action="store_true", help="Una línea de ejemplo por grupo")
     parser.add_argument("--max-por-grupo", type=int, default=50)
     parser.add_argument("--formato", choices=["texto", "json"], default="texto")
@@ -179,8 +193,54 @@ def main(argv=None) -> int:
         parser.error(f"no existe la carpeta {args.ruta}")
 
     entries = [load_entry(d) for d in find_case_dirs(args.ruta)]
+    if args.solo_pendientes:
+        entries = [e for e in entries if not e["analyzed"]]
+    if args.solo_fallidos:
+        failed = [e for e in entries if e["failed_stages"]]
+        lines = [f"Casos con etapas failed: {len(failed)} de {len(entries)}"]
+        lines += [f"{e['case_id']} | {e['verdict']} | {','.join(e['failed_stages'])} | {e['sender'][:40]} | "
+                  f"{e['subject'][:50]}" for e in sorted(failed, key=lambda x: x["case_id"])]
+        text = "\n".join(lines) + "\n"
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(text, encoding="utf-8")
+        else:
+            sys.stdout.write(text)
+        return 0
     common = assign_groups(entries, args.agrupar, args.umbral_comun)
     groups = group_entries(entries)
+    if args.volcar_lotes is not None:
+        if args.tamano < 1 or args.n_lotes < 1:
+            parser.error("--tamano y --n-lotes deben ser >= 1")
+        flat = [e for _, items in groups for e in items]
+        args.volcar_lotes.mkdir(parents=True, exist_ok=True)
+        for n in range(1, args.n_lotes + 1):
+            part = flat[(n - 1) * args.tamano: n * args.tamano]
+            if not part:
+                break
+            lines = [f"Lote {n}: {len(part)} de {len(flat)} casos (tamaño {args.tamano})"]
+            for e in part:
+                lines.append(f"{e['case_id']} | {e['group']} | {e['sender'][:45]} | {e['subject'][:60]} | "
+                             f"{e['auth']} | {e['risk']}")
+            (args.volcar_lotes / f"lote-{n:02d}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"{len(flat)} casos -> {args.volcar_lotes}", file=sys.stderr)
+        return 0
+    if args.lote is not None:
+        if args.lote < 1 or args.tamano < 1:
+            parser.error("--lote y --tamano deben ser >= 1")
+        flat = [e for _, items in groups for e in items]
+        part = flat[(args.lote - 1) * args.tamano: args.lote * args.tamano]
+        lines = [f"Lote {args.lote}: {len(part)} de {len(flat)} casos (tamaño {args.tamano})"]
+        for e in part:
+            lines.append(f"{e['case_id']} | {e['group']} | {e['sender'][:45]} | {e['subject'][:60]} | "
+                         f"{e['auth']} | {e['risk']}")
+        text = "\n".join(lines) + "\n"
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(text, encoding="utf-8")
+        else:
+            sys.stdout.write(text)
+        return 0
     if args.formato == "json":
         text = json.dumps({"total": len(entries), "common_domains": sorted(common),
                            "groups": [{"key": k, "cases": [e["case_id"] for e in v]} for k, v in groups]},
