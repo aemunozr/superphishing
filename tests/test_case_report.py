@@ -57,7 +57,22 @@ class CaseReportTests(unittest.TestCase):
         self.assertIn("| phishing | 1 | 25.0 |", text)
         self.assertIn("Carta \\| Gerencia", text)
         self.assertIn("&lt;webmaster@cmfchile.cl&gt;", text)
-        self.assertIn("| Fecha | Origen | Asunto | Veredicto |", text)
+        self.assertIn("| Fecha | Origen | Asunto | Veredicto | Caso |", text)
+        self.assertIn("| CASE-A |", text)
+        sin = case_report.render_markdown(case_report.collect(self.root), self.root, include_case=False)
+        self.assertIn("| Fecha | Origen | Asunto | Veredicto |\n", sin)
+        self.assertNotIn("| CASE-A |", sin)
+
+    def test_cli_includes_case_column_by_default_and_sin_caso_omits_it(self):
+        out = self.root / "out" / "d.csv"
+        self.assertEqual(case_report.main([str(self.root), "--formato", "csv", "--output", str(out)]), 0)
+        lines = out.read_text(encoding="utf-8-sig").splitlines()
+        self.assertEqual(lines[0].split(","), ["Fecha", "Origen", "Asunto", "Veredicto", "Caso"])
+        self.assertTrue(any(line.endswith(",CASE-A") for line in lines))
+        self.assertEqual(case_report.main([str(self.root), "--formato", "csv", "--sin-caso",
+                                           "--output", str(out)]), 0)
+        self.assertEqual(out.read_text(encoding="utf-8-sig").splitlines()[0].split(","),
+                         ["Fecha", "Origen", "Asunto", "Veredicto"])
 
     def test_cli_writes_tsv_without_touching_cases(self):
         before = {p: p.read_bytes() for p in self.root.rglob("*.json")}
@@ -85,7 +100,7 @@ class CaseReportTests(unittest.TestCase):
         self.assertEqual(camps["CMP-202611-01"]["primary"], "CASE-A")
         text = case_report.render_markdown(rows, self.root, include_campaign=True)
         self.assertIn("**Campañas registradas:** 2", text)
-        self.assertIn("| Fecha | Origen | Asunto | Veredicto | Campaña |", text)
+        self.assertIn("| Fecha | Origen | Asunto | Veredicto | Campaña | Caso |", text)
         self.assertIn("| CMP-202611-01 | Amenazas legales | CASE-A | 1 | phishing 1 |", text)
 
     def test_invalid_json_and_phishing_without_campaign_are_reported(self):

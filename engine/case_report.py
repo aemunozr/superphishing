@@ -12,7 +12,7 @@ fraud sin campaña; con --estricto, esos avisos devuelven código 1.
 Ejemplos:
   case_report.py cases\\2026\\11
   case_report.py cases --desde 2026-11-01 --hasta 2026-11-30 --output storage\\resumen-noviembre.md
-  case_report.py cases\\2026\\11 --formato tsv --incluir-caso
+  case_report.py cases\\2026\\11 --formato tsv --sin-caso   (la columna Caso se incluye por defecto)
   case_report.py cases\\2026\\11 --incluir-campana --estricto
 """
 from __future__ import annotations
@@ -181,7 +181,7 @@ def quality_issues(rows: list[dict]) -> dict:
     }
 
 
-def render_markdown(rows: list[dict], root: Path, include_case: bool = False, title: str | None = None,
+def render_markdown(rows: list[dict], root: Path, include_case: bool = True, title: str | None = None,
                     include_campaign: bool = False) -> str:
     counts = count_verdicts(rows)
     total = len(rows)
@@ -218,7 +218,7 @@ def render_markdown(rows: list[dict], root: Path, include_case: bool = False, ti
     return "\n".join(out) + "\n"
 
 
-def render_delimited(rows: list[dict], delimiter: str, include_case: bool = False,
+def render_delimited(rows: list[dict], delimiter: str, include_case: bool = True,
                      include_campaign: bool = False) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
@@ -254,7 +254,9 @@ def main(argv=None) -> int:
     parser.add_argument("--desde", help="Fecha del correo inicial, incluida (AAAA-MM-DD)")
     parser.add_argument("--hasta", help="Fecha del correo final, incluida (AAAA-MM-DD)")
     parser.add_argument("--formato", choices=["md", "tsv", "csv"], default="md")
-    parser.add_argument("--incluir-caso", action="store_true", help="Añade la columna con el ID del expediente")
+    parser.add_argument("--incluir-caso", action="store_true",
+                        help="Obsoleta: la columna Caso (ID del expediente) ya se incluye por defecto")
+    parser.add_argument("--sin-caso", action="store_true", help="Omite la columna Caso (ID del expediente)")
     parser.add_argument("--incluir-campana", action="store_true",
                         help="Añade la columna con el ID de campaña (findings.json → campaign.id)")
     parser.add_argument("--estricto", action="store_true",
@@ -271,10 +273,11 @@ def main(argv=None) -> int:
         parser.error("--hasta debe ser igual o posterior a --desde")
 
     rows = collect(args.ruta, desde, hasta)
+    include_case = not args.sin_caso
     if args.formato == "md":
-        text = render_markdown(rows, args.ruta, args.incluir_caso, args.titulo, args.incluir_campana)
+        text = render_markdown(rows, args.ruta, include_case, args.titulo, args.incluir_campana)
     else:
-        text = render_delimited(rows, "\t" if args.formato == "tsv" else ",", args.incluir_caso,
+        text = render_delimited(rows, "\t" if args.formato == "tsv" else ",", include_case,
                                 args.incluir_campana)
     issues = quality_issues(rows)
     for case_id, files in issues["invalid_json"]:

@@ -332,7 +332,7 @@ Consulta un expediente con `.venv/bin/python engine/case_cli.py CASE-...`.
 ```bat
 :: Windows (cmd)
 .venv\Scripts\python engine\case_report.py cases\2026\11 --output storage\resumen-noviembre.md
-.venv\Scripts\python engine\case_report.py cases --desde 2026-11-01 --hasta 2026-11-30 --formato csv --incluir-caso --output storage\noviembre.csv
+.venv\Scripts\python engine\case_report.py cases --desde 2026-11-01 --hasta 2026-11-30 --formato csv --output storage\noviembre.csv
 ```
 
 | Opción | Uso |
@@ -340,7 +340,7 @@ Consulta un expediente con `.venv/bin/python engine/case_cli.py CASE-...`.
 | `ruta` | Carpeta raíz (`cases`, `cases\2026\11`) o un expediente |
 | `--desde`, `--hasta` | Filtro por fecha del correo, `AAAA-MM-DD`, ambas incluidas. Los correos sin fecha válida quedan fuera |
 | `--formato` | `md` (por defecto), `tsv` o `csv`. CSV y TSV se escriben en UTF-8 con BOM para Excel |
-| `--incluir-caso` | Añade la columna con el ID del expediente |
+| `--sin-caso` | Omite la columna `Caso` (ID del expediente), que se incluye por defecto. `--incluir-caso` sigue aceptándose pero ya no hace falta |
 | `--incluir-campana` | Añade la columna con el ID de campaña |
 | `--estricto` | Devuelve código 1 si hay `state.json` o `findings.json` mal formados, o casos `phishing`, `malware` o `fraud` sin campaña |
 | `--titulo` | Título del informe Markdown |
