@@ -79,10 +79,10 @@ flowchart LR
 
 | Componente | Dónde corre | Responsabilidad | Escribe en |
 |---|---|---|---|
-| `graph_import.py` + timer | Servidor Ubuntu | Sondeo incremental del buzón; solo descarga adjuntos `.msg` | `storage/` |
-| `revision.py` | Servidor o estación | Revisión manual por rango de fechas | `storage/` |
-| `ingest_msg.py` | Donde se ejecute la ingesta | MSG → EML, extracción, hashes, deduplicación | `cases/`, `storage/cases.db` |
-| `case_report.py` | Servidor o estación | Resumen de expedientes por ruta: total, veredictos y tabla de correos (solo lectura) | Archivo indicado en `--output` |
+| `graph_import.py` | Estación Windows | Sondeo incremental del buzón; solo descarga adjuntos `.msg` | `storage/` |
+| `revision.py` | Estación Windows | Revisión manual por rango de fechas | `storage/` |
+| `ingest_msg.py` | Estación Windows | MSG → EML, extracción, hashes, deduplicación | `cases/`, `storage/cases.db` |
+| `case_report.py` | Estación Windows | Resumen de expedientes por ruta: total, veredictos y tabla de correos (solo lectura) | Archivo indicado en `--output` |
 | `case_index.py` | Estación | Índice y agrupación compacta de casos, lotes de análisis y casos con etapas `failed` (solo lectura) | Archivo indicado en `--output` |
 | `case_set.py` | Estación | Edición segura de veredicto y campañas, y validación de `state.json`/`findings.json` | `analysis/` y `report/` de los casos (solo con `--aplicar`) |
 | `campaign_match.py` | Estación | Sugiere la campaña de casos sin campaña a partir de sus indicadores (solo lectura) | Archivo indicado en `--output` |
@@ -90,14 +90,16 @@ flowchart LR
 | Agente `security-analyst` | Kiro (estación) | Triage, correlación, veredicto, informe | `analysis/` y `report/` del caso |
 | Powers / MCP | Servidores remotos | Reputación, análisis estático, reversing, dinámica | Ninguno en el proyecto |
 
-Hoy la ingesta (servidor) y el análisis (Kiro) no comparten almacenamiento: cada máquina tiene su propio `cases/` y su propia `cases.db`. Para analizar en Kiro expedientes creados en el servidor hay que copiarlos o montar `cases/` compartido.
+La ingesta y el análisis corren en la misma estación Windows y comparten el mismo `cases/` y el mismo `storage/cases.db`. No hay copia de expedientes entre máquinas: el hook `READY` detecta el caso recién creado y lo entrega al agente. Solo los servidores MCP (REMnux, Darknet, GTI, Ghidra, Radare2, x64dbg, Falcon) son remotos.
+
+El despliegue como servicio systemd en Ubuntu (`deploy/ubuntu/`) sigue en el repositorio como alternativa, pero no es el modo de operación actual. Si se reactivara, ingesta y análisis volverían a tener `cases/` y `cases.db` separados.
 
 ## Flujo
 
 ```mermaid
 flowchart TD
     subgraph Ingesta["Ingesta (Python, sin IA)"]
-        A[Buzón de reportes<br/>Microsoft Graph] -->|timer systemd<br/>graph_import.py| C
+        A[Buzón de reportes<br/>Microsoft Graph] -->|ejecución en la estación<br/>graph_import.py| C
         A -->|por fechas<br/>revision.py| C
         B[MSG local o carpeta READY<br/>ingest_msg.py / import_messages.py] --> D
         C[Correo contenedor<br/>solo metadatos del reporte] -->|adjunto .msg<br/>validación OLE| D
@@ -236,7 +238,7 @@ Las credenciales `GRAPH_*` se toman del entorno o, con `--env-file`, de un archi
 .venv\Scripts\python engine\graph_import.py --env-file .env
 ```
 
-En Ubuntu se instala como timer de systemd en `/opt/superphishing`:
+Alternativa (no es el modo actual): en Ubuntu se puede instalar como timer de systemd en `/opt/superphishing`:
 
 ```bash
 sudo ./deploy/ubuntu/install.sh
