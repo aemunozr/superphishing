@@ -21,30 +21,39 @@ flowchart LR
         MB --- GR
     end
 
-    subgraph SRV["Servidor Ubuntu · /opt/superphishing"]
-        TM[systemd timer<br/>cada 5 min] --> SV[superphishing-graph.service<br/>usuario superphishing]
-        SV --> GI[engine/graph_import.py]
-        RV[engine/revision.py<br/>manual por fechas] --> GI
-        GI --> IN[engine/ingest_msg.py<br/>MSG → EML + extracción]
-        IN --> CS[("cases/<br/>expedientes")]
-        IN --> DB[("storage/cases.db<br/>índice, checkpoint,<br/>contenedores")]
-        GI --> ST[("storage/graph_inbox/<br/>MSG descargados")]
-        ENV["/etc/superphishing/graph.env<br/>credenciales GRAPH_*"] -.-> SV
-        VENV[.venv · extract-msg] -.-> IN
-    end
+    subgraph WS["Estación Windows del analista · Kiro · cmd, sin PowerShell · C:\Kiro Projects\superphishing"]
+        subgraph ING["Ingesta (motor Python, sin IA) · .venv\Scripts\python"]
+            GI[engine/graph_import.py<br/>sondeo incremental del buzón]
+            RV[engine/revision.py<br/>manual por fechas] --> GI
+            GI --> IN[engine/ingest_msg.py<br/>MSG → EML + extracción]
+            IN --> SS[engine/static_scan.py<br/>escaneo estático local]
+            GI --> ST[("storage/graph_inbox/<br/>MSG descargados")]
+            ENV[".env local<br/>GRAPH_* · REMNUX_STAGE_* · WEBDAV_*<br/>ignorado por git"] -.-> GI
+            VENV[.venv · extract-msg] -.-> IN
+        end
 
-    subgraph WS["Estación del analista · Kiro · Windows con cmd, sin PowerShell"]
-        STR[Steering<br/>security-analysis · mcp-status]
-        HK[Hook READY<br/>analizar-expediente-nuevo]
-        AG["Agente security-analyst<br/>shell denegado,<br/>escribe solo analysis y report"]
-        SK[Skills workspace<br/>triage · email · url ·<br/>mcp-discovery · reporting]
-        PW[Powers<br/>threat-intelligence · static-analysis ·<br/>reverse-engineering · dynamic-analysis ·<br/>exposure-hunting]
-        STR -.->|reglas siempre cargadas| AG
-        HK -->|caso nuevo no finalizado| AG
-        AG --> SK
-        AG --> PW
-        CL[("cases/ local<br/>state.json · findings.json ·<br/>final-report.md")]
-        AG -->|lee artefactos,<br/>escribe solo análisis| CL
+        subgraph STO["Almacenamiento único (compartido por ingesta y análisis)"]
+            CS[("cases/<br/>expedientes<br/>state.json · findings.json ·<br/>final-report.md")]
+            DB[("storage/cases.db<br/>índice, checkpoint,<br/>contenedores, caché VT")]
+        end
+
+        subgraph AGT["Análisis (Kiro)"]
+            STR[Steering<br/>security-analysis · mcp-status]
+            HK[Hook READY<br/>analizar-expediente-nuevo]
+            AG["Agente security-analyst<br/>shell denegado,<br/>escribe solo analysis y report"]
+            SK[Skills workspace<br/>triage · email · url ·<br/>mcp-discovery · reporting]
+            PW[Powers<br/>threat-intelligence · static-analysis ·<br/>reverse-engineering · dynamic-analysis ·<br/>exposure-hunting]
+            STR -.->|reglas siempre cargadas| AG
+            HK -->|caso nuevo no finalizado| AG
+            AG --> SK
+            AG --> PW
+        end
+
+        SS --> CS
+        IN --> CS
+        IN --> DB
+        CS -->|READY| HK
+        AG -->|lee artefactos,<br/>escribe solo análisis| CS
     end
 
     subgraph MCP["Servidores MCP"]
@@ -58,8 +67,7 @@ flowchart LR
     end
 
     GI -->|OAuth2 client credentials<br/>HTTPS| GR
-    IN -.->|"remnux_stage.py · adjuntos de riesgo<br/>WebDAV, scp o carpeta montada"| RM
-    CS -. "copia de expedientes<br/>(hoy manual)" .-> CL
+    SS -.->|"remnux_stage.py · adjuntos de riesgo<br/>WebDAV, scp o carpeta montada"| RM
     PW -->|threat-intelligence| DN
     PW -->|threat-intelligence| GT
     PW -->|static-analysis| RM
@@ -75,6 +83,10 @@ flowchart LR
 | `revision.py` | Servidor o estación | Revisión manual por rango de fechas | `storage/` |
 | `ingest_msg.py` | Donde se ejecute la ingesta | MSG → EML, extracción, hashes, deduplicación | `cases/`, `storage/cases.db` |
 | `case_report.py` | Servidor o estación | Resumen de expedientes por ruta: total, veredictos y tabla de correos (solo lectura) | Archivo indicado en `--output` |
+| `case_index.py` | Estación | Índice y agrupación compacta de casos, lotes de análisis y casos con etapas `failed` (solo lectura) | Archivo indicado en `--output` |
+| `case_set.py` | Estación | Edición segura de veredicto y campañas, y validación de `state.json`/`findings.json` | `analysis/` y `report/` de los casos (solo con `--aplicar`) |
+| `campaign_match.py` | Estación | Sugiere la campaña de casos sin campaña a partir de sus indicadores (solo lectura) | Archivo indicado en `--output` |
+| `ioc_export.py` | Estación | Lista consolidada de IOC para bloqueo, con reglas de plataformas compartidas (solo lectura) | Archivo indicado en `--output` |
 | Agente `security-analyst` | Kiro (estación) | Triage, correlación, veredicto, informe | `analysis/` y `report/` del caso |
 | Powers / MCP | Servidores remotos | Reputación, análisis estático, reversing, dinámica | Ninguno en el proyecto |
 
@@ -365,6 +377,45 @@ La ingesta deduplica por SHA-256 del MSG usando `storage/cases.db`, así que bor
 .venv\Scripts\python engine\case_store.py --purge-missing            :: solo lista
 .venv\Scripts\python engine\case_store.py --purge-missing --apply    :: borra esas filas del índice
 .venv\Scripts\python engine\revision.py 17-11 --reprocesar --env-file .env
+```
+
+### Campañas, veredictos e IOC
+
+Estos tres scripts evitan editar a mano los JSON de los expedientes y sacar a mano los IOC de bloqueo. Ninguno usa red ni IA.
+
+**`case_set.py`** cambia veredicto y campañas. Por defecto solo muestra el plan; con `--aplicar` escribe de forma atómica y solo si todos los expedientes se pudieron procesar. Los casos se indican con el `CASE-ID` o un sufijo único (`66aa59ef`).
+
+```bat
+:: Cambiar el veredicto por revisión manual (deja analyst_override, analyst_review y una nota en el informe;
+:: si el nuevo veredicto no es phishing/malware/fraud, retira la campaña y conserva legacy_id)
+.venv\Scripts\python engine\case_set.py veredicto 6b4072fa --raiz cases --veredicto legitimate --severidad none --confianza medium --motivo "Revisión manual del analista" --aplicar
+
+:: Asignar casos maliciosos a una campaña; el primero (o --principal) queda como caso principal
+.venv\Scripts\python engine\case_set.py campana-asignar 66aa59ef --id CMP-202611-27 --nombre "Falso DocuSign vía CleverReach" --aplicar
+
+:: Retirar la campaña, renumerar con un mapa (una sola pasada, sin encadenar) y fusionar
+.venv\Scripts\python engine\case_set.py campana-quitar 47ec5491 --motivo "Agrupación benigna retirada" --aplicar
+.venv\Scripts\python engine\case_set.py campana-renumerar --raiz cases\2026\10 --mapa CMP-202610-03=CMP-202610-01 --texto
+.venv\Scripts\python engine\case_set.py campana-fusionar --raiz cases\2026\10 --desde CMP-202610-53 CMP-202610-55 --hacia CMP-202610-10 --principal b0baa212 --nombre "Falso aviso legal" --relacionada CMP-202611-01
+
+:: Validar vocabulario, coherencia state/findings y bloque campaign de todos los casos
+.venv\Scripts\python engine\case_set.py validar --raiz cases\2026\11 --estricto
+```
+
+`campana-renumerar` guarda el ID anterior en `legacy_id` y no reprocesa casos que ya lo tienen (usa `--forzar` para ignorarlo). Con `--texto` reemplaza también las menciones de IDs en `findings.json`, `state.json` e informe. Ejecútalo primero sin `--aplicar`.
+
+**`campaign_match.py`** compara los indicadores de cada caso sin campaña con los de las campañas existentes (hash SHA-256 de adjuntos, hosts y dominios de enlaces, IPs, dominio del remitente y la forma del host, como `#.#.#.#.host.secureserver.net`) y sugiere una campaña con el puntaje y la evidencia. Los indicadores que aparecen en muchos casos o en varias campañas se ignoran por ser infraestructura común. No asigna nada: la decisión y la asignación (`case_set.py campana-asignar`) son del analista.
+
+```bat
+.venv\Scripts\python engine\campaign_match.py cases\2026\11 --ref cases\2026                  :: phishing/malware/fraud sin campaña
+.venv\Scripts\python engine\campaign_match.py cases\2026\11 --ref cases\2026 --caso 66aa59ef  :: un caso concreto
+```
+
+**`ioc_export.py`** reúne los IOC de `iocs_for_blocking` e `iocs_for_monitoring` de los casos phishing, malware y fraud (con `--incluir-suspicious`, también los suspicious), los deduplica y agrega campañas, número de casos y fechas. Reglas: no propone bloquear dominios de plataformas compartidas (`share.google`, `sendgrid.net`, `docusign.net`...), bloquea el host exacto en hostings con subdominio por cliente (`cloudapp.azure.com`, `host.secureserver.net`), limpia las URL de query y de rutas con el correo de la víctima, y deja en `monitorear` las IPs de grandes proveedores y los IOC cuyo contexto dice solo vigilar. Los dominios a excluir se amplían con `--nobloquear archivo.txt`.
+
+```bat
+.venv\Scripts\python engine\ioc_export.py cases\2026\10 cases\2026\11 --output storage\ioc-bloqueo.csv
+.venv\Scripts\python engine\ioc_export.py cases\2026\11 --formato txt --solo-campana CMP-202611-01   :: solo valores a bloquear
 ```
 
 ## Pruebas
