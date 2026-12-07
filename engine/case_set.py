@@ -13,14 +13,21 @@ Subcomandos:
   campana-quitar    Retira la campaña (id null, role none, legacy_id con el ID anterior).
   campana-renumerar Cambia IDs de campaña según un mapa VIEJO=NUEVO (en una sola pasada, sin encadenar).
   campana-fusionar  Fusiona varias campañas en una.
-  validar     Revisa vocabulario, coherencia state/findings y bloque campaign de todos los expedientes.
+  cerrar      Cierra las etapas que siguen en pending/running en casos que ya tienen veredicto, con la hora
+              real del sistema (triage y report como completed; el resto como skipped salvo --completar).
+              Rellena completed_utc/created_utc ausentes con la última actualización registrada.
+  validar     Revisa vocabulario, coherencia state/findings, bloque campaign, etapas abiertas en casos
+              finalizados, completed_utc y campos de los hallazgos. A los casos maliciosos sin campaña les
+              añade la sugerencia fuerte de campaign_match.py (--ref para buscar campañas fuera de --raiz).
 
 Ejemplos:
   case_set.py veredicto CASE-20261120-130356-6b4072fa --veredicto legitimate --severidad none --confianza medium --motivo "Revisión manual" --aplicar
   case_set.py campana-asignar 66aa59ef --id CMP-202611-27 --nombre "Falso DocuSign" --aplicar
   case_set.py campana-renumerar --raiz cases\\2026\\10 --mapa CMP-202610-03=CMP-202610-01 --mapa CMP-202610-04=CMP-202610-02 --texto
   case_set.py campana-fusionar --raiz cases\\2026\\10 --desde CMP-202610-53 CMP-202610-55 --hacia CMP-202610-10 --principal CASE-20261125-183347-b0baa212 --nombre "Falso aviso legal"
-  case_set.py validar --raiz cases\\2026\\11 --estricto
+  case_set.py cerrar --raiz cases\\2026\\12 --aplicar
+  case_set.py cerrar 8f28bd2d --completar ioc_analysis --aplicar
+  case_set.py validar --raiz cases\\2026\\12 --ref cases\\2026 --estricto
 """
 from __future__ import annotations
 
@@ -45,6 +52,13 @@ CONFIDENCES = ("high", "medium", "low", "unknown")
 STAGE_STATUSES = ("pending", "running", "completed", "skipped", "not_applicable", "failed")
 MALICIOUS = ("phishing", "malware", "fraud")
 ROLES = ("primary", "member", "none")
+OPEN_STAGES = ("pending", "running")
+# Etapas que un caso con veredicto e informe ya cumplió por definición.
+CLOSE_AS_COMPLETED = ("triage", "report")
+# Campos mínimos de cada hallazgo (Skill evidence-reporting).
+REQUIRED_FINDING_FIELDS = ("id", "title", "observation", "interpretation", "created_utc")
+# Puntaje de campaign_match.py a partir del cual la sugerencia es "alta".
+STRONG_MATCH_POINTS = 10
 CAMPAIGN_ID = re.compile(r"^CMP-\d{6}-\d{2,3}$")
 CAMPAIGN_TOKEN = re.compile(r"(?<![\w-])CMP-\d{6}-\d{2,3}(?!\d)")
 SKIP_TEXT_KEYS = ("legacy_id", "id")
@@ -372,9 +386,116 @@ def op_merge(cf: CaseFiles, a) -> list[str]:
     return [f"campaña {old} -> {a.hacia} ({camp['role']})"]
 
 
+def _is_timestamp(value) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def _join_note(old, new: str) -> str:
+    old = str(old or "").strip()
+    # Las notas por defecto de la ingesta ("Pendiente ...") se sustituyen; las del agente se conservan.
+    if not old or old.lower().startswith("pendiente"):
+        return new
+    return f"{old} | {new}"
+
+
+def op_close(cf: CaseFiles, a) -> list[str]:
+    """Cierra las etapas abiertas de un caso con veredicto, con la hora real del sistema."""
+    state = cf.json("state")
+    if state is None:
+        raise CaseSetError(f"{cf.id}: no tiene analysis/state.json")
+    verdict = str(state.get("verdict") or "").lower()
+    if verdict not in VERDICTS:
+        if a.explicit:
+            raise CaseSetError(f"{cf.id}: veredicto {verdict or 'ausente'}; analiza el caso antes de cerrarlo")
+        return []
+    stages = state.get("stages") if isinstance(state.get("stages"), dict) else {}
+    unknown = sorted(set(a.completar or []) - set(stages))
+    if unknown:
+        raise CaseSetError(f"{cf.id}: etapas desconocidas en --completar: {', '.join(unknown)}")
+    ts = now_utc()
+    fallback = next((v for v in (state.get("finalized_utc"), state.get("updated_utc")) if _is_timestamp(v)), ts)
+    closed: dict[str, list[str]] = {}
+    stamped = []
+    for name, stage in stages.items():
+        if not isinstance(stage, dict):
+            continue
+        status = stage.get("status")
+        if status in OPEN_STAGES:
+            if name == "report" and cf.report() is None:
+                raise CaseSetError(f"{cf.id}: sin report/final-report.md; no se puede cerrar la etapa report")
+            new = "completed" if (name in CLOSE_AS_COMPLETED or name in (a.completar or [])) else "skipped"
+            if new == "completed":
+                note = f"Cerrada por case_set.py cerrar ({ts}): veredicto {verdict} emitido. Ver findings.json."
+            else:
+                note = (f"Cerrada por case_set.py cerrar ({ts}): seguía en {status} con el veredicto ya emitido; "
+                        "no consta resultado propio de la etapa. Ver findings.json.")
+            stage.update({"status": new, "note": _join_note(stage.get("note"), note), "updated_utc": ts,
+                          "completed_utc": ts if new == "completed" else stage.get("completed_utc")})
+            if new == "completed" and not _is_timestamp(stage.get("started_utc")):
+                stage["started_utc"] = ts
+            closed.setdefault(new, []).append(name)
+        elif status == "completed" and not _is_timestamp(stage.get("completed_utc")):
+            source = stage.get("updated_utc") if _is_timestamp(stage.get("updated_utc")) else fallback
+            stage["completed_utc"] = source
+            stage["note"] = _join_note(stage.get("note"), f"completed_utc tomado de la última actualización "
+                                                          f"registrada ({source}) por case_set.py cerrar.")
+            stamped.append(name)
+    notes = [f"{status}: {', '.join(names)}" for status, names in closed.items()]
+    if stamped:
+        notes.append(f"completed_utc rellenado: {', '.join(stamped)}")
+    findings = cf.json("findings")
+    items = findings.get("findings") if isinstance(findings, dict) else None
+    if isinstance(items, list):
+        missing = [f for f in items if isinstance(f, dict) and not _is_timestamp(f.get("created_utc"))]
+        for item in missing:
+            item["created_utc"] = fallback
+        if missing:
+            notes.append(f"created_utc rellenado en {len(missing)} hallazgo(s) con {fallback}")
+    if state.get("finalized") is not True:
+        state["finalized"] = True
+        notes.append("finalized=true")
+    if not _is_timestamp(state.get("finalized_utc")):
+        # Última escritura del agente (o ahora, si no hay ninguna válida).
+        state["finalized_utc"] = fallback
+    if cf.changed():
+        state["updated_utc"] = ts
+    return notes
+
+
 # ----- validación -----
 
-def validate_case(cf: CaseFiles) -> list[str]:
+def _finding_schema_issues(findings: dict) -> list[str]:
+    items = findings.get("findings")
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        return ["findings.findings no es una lista"]
+    missing: dict[str, int] = {}
+    bad = 0
+    for item in items:
+        if not isinstance(item, dict):
+            bad += 1
+            continue
+        for field in REQUIRED_FINDING_FIELDS:
+            value = item.get(field)
+            if value in (None, "") or (field == "created_utc" and not _is_timestamp(value)):
+                missing[field] = missing.get(field, 0) + 1
+    issues = []
+    if bad:
+        issues.append(f"findings: {bad} hallazgo(s) que no son objeto")
+    if missing:
+        detail = ", ".join(f"{k} x{n}" for k, n in missing.items())
+        issues.append(f"findings: hallazgos sin campos del esquema ({detail})")
+    return issues
+
+
+def validate_case(cf: CaseFiles, suggestion: str | None = None) -> list[str]:
     issues = []
     try:
         state = cf.json("state")
@@ -392,10 +513,20 @@ def validate_case(cf: CaseFiles) -> list[str]:
                 issues.append(f"state.stages.{name}.status inválido: {stage.get('status')!r}")
         if not isinstance(state.get("finalized"), bool):
             issues.append("state.finalized no es booleano")
+        stages = state.get("stages") if isinstance(state.get("stages"), dict) else {}
+        open_stages = [n for n, s in stages.items() if isinstance(s, dict) and s.get("status") in OPEN_STAGES]
+        if state.get("finalized") is True and open_stages:
+            issues.append(f"caso finalizado con etapas abiertas: {', '.join(open_stages)} (use case_set.py cerrar)")
+        undated = [n for n, s in stages.items() if isinstance(s, dict) and s.get("status") == "completed"
+                   and not _is_timestamp(s.get("completed_utc"))]
+        if undated:
+            issues.append(f"etapas completed sin completed_utc: {', '.join(undated)} (use case_set.py cerrar)")
     if findings:
         for field, vocab in (("verdict", VERDICTS), ("severity", SEVERITIES), ("confidence", CONFIDENCES)):
             if field in findings and findings[field] not in vocab:
                 issues.append(f"findings.{field} fuera de vocabulario: {findings[field]!r}")
+        issues.extend(_finding_schema_issues(findings))
+    hint = f"; {suggestion}" if suggestion else ""
     if sv and fv and sv != fv:
         issues.append(f"veredicto distinto: state={sv} findings={fv}")
     verdict = str(sv or fv or "")
@@ -405,7 +536,7 @@ def validate_case(cf: CaseFiles) -> list[str]:
         if isinstance(raw, str):
             issues.append("campaign en formato heredado (texto); use un bloque")
         elif raw is None and verdict in MALICIOUS:
-            issues.append("caso malicioso sin bloque campaign")
+            issues.append(f"caso malicioso sin bloque campaign{hint}")
         elif camp is not None:
             cid = camp.get("id")
             if cid is not None and not CAMPAIGN_ID.match(str(cid)):
@@ -415,7 +546,7 @@ def validate_case(cf: CaseFiles) -> list[str]:
             if cid and verdict not in MALICIOUS and verdict:
                 issues.append(f"veredicto {verdict} con campaña {cid} (política: solo phishing/malware/fraud)")
             if not cid and verdict in MALICIOUS:
-                issues.append(f"veredicto {verdict} sin campaña")
+                issues.append(f"veredicto {verdict} sin campaña{hint}")
             if cid and camp.get("role") == "primary" and camp.get("primary_case") != cf.id:
                 issues.append("role primary pero primary_case es otro caso")
             if cid and camp.get("role") == "member" and not camp.get("primary_case"):
@@ -423,6 +554,35 @@ def validate_case(cf: CaseFiles) -> list[str]:
             if not cid and camp.get("role") not in (None, "none"):
                 issues.append("campaign sin id pero con role distinto de none")
     return issues
+
+
+def _needs_campaign(cf: CaseFiles) -> bool:
+    try:
+        findings = cf.json("findings")
+        verdict = verdict_of(cf)
+    except CaseSetError:
+        return False
+    camp = campaign_of(findings) if findings else None
+    return verdict in MALICIOUS and not (camp and camp.get("id"))
+
+
+def campaign_suggestions(candidates: list[Path], ref_roots: list[Path]) -> dict[str, str]:
+    """Sugerencia fuerte de campaign_match.py (solo lectura) para casos maliciosos sin campaña."""
+    if not candidates:
+        return {}
+    import campaign_match  # carga diferida: solo hace falta si hay casos sin campaña
+    ref_dirs = {}
+    for root in ref_roots:
+        for d in find_case_dirs(root):
+            ref_dirs[d.resolve()] = d
+    campaigns, ignore = campaign_match.build_reference(list(ref_dirs.values()), 0.02, 3)
+    out = {}
+    for result in campaign_match.match(candidates, campaigns, ignore, STRONG_MATCH_POINTS, 1):
+        if result["suggestions"]:
+            s = result["suggestions"][0]
+            out[result["case_id"]] = (f"campaign_match sugiere {s['campaign']} ({s['points']} pts, principal "
+                                      f"{s['primary'] or 'n/c'}): {'; '.join(s['evidence'][:3])}")
+    return out
 
 
 # ----- ejecución -----
@@ -515,8 +675,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--nombre")
     p.add_argument("--relacionada", action="append")
 
+    p = sub.add_parser("cerrar", help="Cierra con la hora real las etapas abiertas de casos con veredicto")
+    p.add_argument("--raiz", type=Path, default=Path("cases"), help="Carpeta raíz de expedientes (cases)")
+    p.add_argument("--aplicar", action="store_true", help="Escribe los cambios (por defecto solo muestra el plan)")
+    p.add_argument("casos", nargs="*",
+                   help="CASE-ID o sufijo único; sin casos, todos los que tengan veredicto bajo --raiz")
+    p.add_argument("--completar", action="append", metavar="ETAPA",
+                   help="Etapa abierta que se cierra como completed en vez de skipped (repetible)")
+
     p = sub.add_parser("validar", help="Valida vocabulario y coherencia")
     p.add_argument("--raiz", type=Path, default=Path("cases"))
+    p.add_argument("--ref", type=Path, action="append",
+                   help="Carpeta(s) con campañas para sugerir la de los casos maliciosos sin campaña (por defecto --raiz)")
     p.add_argument("--estricto", action="store_true", help="Código 1 si hay problemas")
     return parser
 
@@ -526,12 +696,18 @@ def main(argv=None) -> int:
     try:
         if not args.raiz.is_dir():
             raise CaseSetError(f"no existe la carpeta {args.raiz}")
+        if args.cmd == "cerrar":
+            args.explicit = bool(args.casos)
+            dirs = resolve_cases(args.raiz, args.casos) if args.casos else find_case_dirs(args.raiz)
+            return run_over(dirs, lambda cf: op_close(cf, args), args.aplicar)
         if args.cmd == "validar":
             total = 0
             dirs = find_case_dirs(args.raiz)
-            for d in dirs:
-                cf = CaseFiles(d)
-                for issue in validate_case(cf):
+            files = [CaseFiles(d) for d in dirs]
+            hints = campaign_suggestions([cf.dir for cf in files if _needs_campaign(cf)],
+                                         args.ref or [args.raiz])
+            for cf in files:
+                for issue in validate_case(cf, hints.get(cf.id)):
                     print(f"{cf.id}: {issue}")
                     total += 1
             print(f"{len(dirs)} expedientes revisados, {total} problema(s)", file=sys.stderr)
