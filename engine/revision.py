@@ -27,9 +27,9 @@ from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Optional, Tuple
 
-from graph_import import (ENV_FILE_HELP, GRAPH_ROOT, REQUIRED_ENV, GraphClient, preload_env_file, GraphError, format_utc,
-                          get_container, handle_container, init_poll_state, is_msg_candidate,
-                          messages_url, quote, source_key, container_metadata)
+from graph_import import (ENV_FILE_HELP, GRAPH_ROOT, REQUIRED_ENV, SUMMARY_FILE_HELP, GraphClient, preload_env_file,
+                          GraphError, emit_summary, format_utc, get_container, handle_container, init_poll_state,
+                          is_msg_candidate, messages_url, quote, run_locked, source_key, container_metadata)
 
 DAY_MONTH = re.compile(r"^(\d{1,2})[-/](\d{1,2})$")
 DAY_MONTH_YEAR = re.compile(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$")
@@ -146,6 +146,7 @@ def main() -> int:
     parser.add_argument("--staging", type=Path, default=Path("storage/graph_inbox"))
     parser.add_argument("--output", type=Path, default=Path("cases"))
     parser.add_argument("--db", type=Path, default=Path("storage/cases.db"))
+    parser.add_argument("--resumen", type=Path, metavar="ARCHIVO", help=SUMMARY_FILE_HELP)
     args = parser.parse_args()
 
     if len(args.fechas) > 2:
@@ -178,18 +179,23 @@ def main() -> int:
 
     print(f"Revisando {args.mailbox}/{args.folder} desde {start_utc.astimezone(tz):%Y-%m-%d %H:%M %Z} "
           f"hasta {end_utc.astimezone(tz):%Y-%m-%d %H:%M %Z}", file=sys.stderr)
-    client = GraphClient(os.environ["GRAPH_TENANT_ID"], os.environ["GRAPH_CLIENT_ID"], os.environ["GRAPH_CLIENT_SECRET"])
-    try:
-        summary = review(client, args.mailbox, args.folder, args.staging, args.output, args.db,
-                         start_utc, end_utc, args.top, args.reprocesar, args.listar)
-    except GraphError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    if summary.get("aborted"):
-        print(f"AVISO: revisión interrumpida; relanza el mismo comando para completar: {summary['aborted']}",
-              file=sys.stderr)
-    return 1 if summary["counts"].get("error") or summary.get("aborted") else 0
+    def run() -> int:
+        client = GraphClient(os.environ["GRAPH_TENANT_ID"], os.environ["GRAPH_CLIENT_ID"],
+                             os.environ["GRAPH_CLIENT_SECRET"])
+        try:
+            summary = review(client, args.mailbox, args.folder, args.staging, args.output, args.db,
+                             start_utc, end_utc, args.top, args.reprocesar, args.listar)
+        except GraphError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        emit_summary(summary, args.resumen)
+        if summary.get("aborted"):
+            print(f"AVISO: revisión interrumpida; relanza el mismo comando para completar: {summary['aborted']}",
+                  file=sys.stderr)
+        return 1 if summary["counts"].get("error") or summary.get("aborted") else 0
+
+    # --listar no crea casos ni toca la base: puede correr junto a una ingesta.
+    return run() if args.listar else run_locked(args.db, "revision", run)
 
 
 if __name__ == "__main__":

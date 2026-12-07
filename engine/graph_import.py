@@ -29,6 +29,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 from case_store import db_session, get_case_by_hash
 from common import safe_name, sha256_bytes, write_json
+from ingest_lock import LOCKED_EXIT_CODE, IngestLocked, ingest_lock
 from ingest_msg import MAX_MSG_BYTES, process_case
 
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0"
@@ -397,6 +398,29 @@ def load_env_file(path: Path, environ=os.environ, prefixes: tuple = ("GRAPH_",))
 
 
 ENV_FILE_HELP = "Archivo KEY=VALUE del que cargar solo variables GRAPH_*, REMNUX_STAGE_* y WEBDAV_* (p. ej. .env); no pisa el entorno"
+SUMMARY_FILE_HELP = ("Escribe el resumen JSON en este archivo (UTF-8) en lugar de la consola; "
+                     "la consola solo muestra los conteos")
+
+
+def emit_summary(summary: dict, path: Optional[Path]) -> None:
+    """Imprime el resumen o lo escribe en un archivo (atómico) dejando una línea corta en consola."""
+    text = json.dumps(summary, ensure_ascii=False, indent=2)
+    if not path:
+        print(text)
+        return
+    write_json(path, summary)
+    counts = ", ".join(f"{k}={v}" for k, v in sorted(summary.get("counts", {}).items())) or "sin correos"
+    print(f"Resumen -> {path} ({counts})")
+
+
+def run_locked(db_path: Path, owner: str, func: Callable[[], int]) -> int:
+    """Ejecuta func con el bloqueo de ingesta; si otra ingesta lo tiene, sale con LOCKED_EXIT_CODE."""
+    try:
+        with ingest_lock(db_path, owner):
+            return func()
+    except IngestLocked as exc:
+        print(f"ERROR: {exc}. No se inició otra pasada.", file=sys.stderr)
+        return LOCKED_EXIT_CODE
 
 
 def preload_env_file() -> bool:
@@ -432,6 +456,7 @@ def main() -> int:
     parser.add_argument("--staging", type=Path, default=Path("storage/graph_inbox"))
     parser.add_argument("--output", type=Path, default=Path("cases"))
     parser.add_argument("--db", type=Path, default=Path("storage/cases.db"))
+    parser.add_argument("--resumen", type=Path, metavar="ARCHIVO", help=SUMMARY_FILE_HELP)
     args = parser.parse_args()
 
     missing = [name for name in REQUIRED_ENV if not (args.mailbox if name == "GRAPH_MAILBOX" else os.environ.get(name))]
@@ -443,17 +468,21 @@ def main() -> int:
         except ValueError:
             parser.error("--since debe ser ISO 8601, p. ej. 2026-11-01T00:00:00Z")
 
-    client = GraphClient(os.environ["GRAPH_TENANT_ID"], os.environ["GRAPH_CLIENT_ID"], os.environ["GRAPH_CLIENT_SECRET"])
-    try:
-        summary = poll(client, args.mailbox, args.folder, args.staging, args.output, args.db,
-                       args.since, args.lookback_hours, args.overlap_minutes, args.top)
-    except GraphError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    if summary.get("aborted"):
-        print(f"AVISO: pasada interrumpida, se reintentará en la siguiente: {summary['aborted']}", file=sys.stderr)
-    return 1 if summary["counts"].get("error") or summary.get("aborted") else 0
+    def run() -> int:
+        client = GraphClient(os.environ["GRAPH_TENANT_ID"], os.environ["GRAPH_CLIENT_ID"],
+                             os.environ["GRAPH_CLIENT_SECRET"])
+        try:
+            summary = poll(client, args.mailbox, args.folder, args.staging, args.output, args.db,
+                           args.since, args.lookback_hours, args.overlap_minutes, args.top)
+        except GraphError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        emit_summary(summary, args.resumen)
+        if summary.get("aborted"):
+            print(f"AVISO: pasada interrumpida, se reintentará en la siguiente: {summary['aborted']}", file=sys.stderr)
+        return 1 if summary["counts"].get("error") or summary.get("aborted") else 0
+
+    return run_locked(args.db, "graph_import", run)
 
 
 if __name__ == "__main__":
