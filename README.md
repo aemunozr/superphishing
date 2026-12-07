@@ -79,12 +79,12 @@ flowchart LR
 
 | Componente | Dónde corre | Responsabilidad | Escribe en |
 |---|---|---|---|
-| `graph_import.py` | Estación Windows | Sondeo incremental del buzón; solo descarga adjuntos `.msg` | `storage/` |
-| `revision.py` | Estación Windows | Revisión manual por rango de fechas | `storage/` |
+| `graph_import.py` | Estación Windows, vía Programador de tareas (`deploy\windows\ingesta.cmd`) | Sondeo incremental del buzón; solo descarga adjuntos `.msg`. Una pasada a la vez (`storage/ingest.lock`) | `storage/` |
+| `revision.py` | Estación Windows | Revisión manual por rango de fechas; comparte el bloqueo de ingesta | `storage/` |
 | `ingest_msg.py` | Estación Windows | MSG → EML, extracción, hashes, deduplicación | `cases/`, `storage/cases.db` |
 | `case_report.py` | Estación Windows | Resumen de expedientes por ruta: total, veredictos y tabla de correos (solo lectura) | Archivo indicado en `--output` |
 | `case_index.py` | Estación | Índice y agrupación compacta de casos, lotes de análisis y casos con etapas `failed` (solo lectura) | Archivo indicado en `--output` |
-| `case_set.py` | Estación | Edición segura de veredicto y campañas, y validación de `state.json`/`findings.json` | `analysis/` y `report/` de los casos (solo con `--aplicar`) |
+| `case_set.py` | Estación | Edición segura de veredicto y campañas, cierre de etapas con la hora real y validación de `state.json`/`findings.json` | `analysis/` de los casos (solo con `--aplicar`); `report/` solo en veredicto y campañas |
 | `campaign_match.py` | Estación | Sugiere la campaña de casos sin campaña a partir de sus indicadores (solo lectura) | Archivo indicado en `--output` |
 | `ioc_export.py` | Estación | Lista consolidada de IOC para bloqueo, con reglas de plataformas compartidas (solo lectura) | Archivo indicado en `--output` |
 | Agente `security-analyst` | Kiro (estación) | Triage, correlación, veredicto, informe | `analysis/` y `report/` del caso |
@@ -236,7 +236,27 @@ Las credenciales `GRAPH_*` se toman del entorno o, con `--env-file`, de un archi
 ```bat
 :: Windows (cmd)
 .venv\Scripts\python engine\graph_import.py --env-file .env
+.venv\Scripts\python engine\graph_import.py --env-file .env --resumen storage\logs\graph-import-ultima.json
 ```
+
+Con `--resumen ARCHIVO`, el resumen JSON completo se escribe en ese archivo (UTF-8) y la consola solo muestra los conteos (`imported=3, duplicate=1`). `revision.py` admite la misma opción.
+
+**Una sola ingesta a la vez.** `graph_import.py` y `revision.py` toman un bloqueo exclusivo sobre `storage/ingest.lock` antes de empezar. Si hay otra pasada en curso, terminan con código 3 y un mensaje con el PID y la hora de inicio de la otra, sin tocar casos ni la base. Es un bloqueo del sistema operativo: si el proceso muere, se libera solo, y el archivo que queda en disco no bloquea nada. `revision.py --listar` no lo necesita, porque no crea casos. Además, el renombrado final del expediente (`.CASE-....part` → `CASE-...`) se reintenta 5 veces si el antivirus o el indexador lo bloquean un instante (`WinError 5`).
+
+#### Programador de tareas de Windows (modo actual)
+
+La ingesta periódica se lanza con `deploy\windows\ingesta.cmd`, que ejecuta una pasada desde la raíz del proyecto con el venv y el `.env` local. Deja el resumen de la última pasada en `storage\logs\graph-import-ultima.json` y acumula avisos, errores y el código de salida en `storage\logs\graph-import.log`. No conviene lanzar la ingesta desde el chat de Kiro: la herramienta de shell puede dar por terminado el comando mientras sigue corriendo, y antes del bloqueo eso provocaba pasadas simultáneas.
+
+Para crear la tarea cada 5 minutos con el usuario actual (ejecutar una vez en `cmd`; ajusta la ruta si el proyecto está en otro lugar):
+
+```bat
+schtasks /Create /TN "superphishing\ingesta" /SC MINUTE /MO 5 /TR "\"C:\Kiro Projects\superphishing\deploy\windows\ingesta.cmd\"" /F
+schtasks /Run /TN "superphishing\ingesta"          :: prueba manual
+schtasks /Query /TN "superphishing\ingesta" /V /FO LIST
+schtasks /Change /TN "superphishing\ingesta" /DISABLE   :: pausar
+```
+
+La tarea solo corre con la sesión del usuario iniciada. Para que corra sin sesión hace falta `/RU` con una cuenta y contraseña, o una cuenta de servicio, según la política del equipo. Si una pasada dura más de 5 minutos, la siguiente sale con código 3 y no hace nada.
 
 Alternativa (no es el modo actual): en Ubuntu se puede instalar como timer de systemd en `/opt/superphishing`:
 
@@ -264,6 +284,13 @@ El MCP `gti-agentic` (agente conversacional de Google Threat Intelligence) queda
 Las herramientas MCP de REMnux solo ven archivos de su propio host; no pueden leer la estación ni el servidor de ingesta. Por eso la ingesta, después de `static_scan.py` y antes de escribir `READY`, envía allí los adjuntos de `escalate_to_remnux` con `engine/remnux_stage.py` y deja `extracted/remnux_stage.json` con la ruta que usa el agente (`mcp_path`). Las muestras se guardan como `<sha256>.bin`, sin extensión ejecutable, y nunca se abren ni se ejecutan.
 
 `static_scan.py` escala los PDF y SVG/HTML con contenido activo y los tipos sin escáner local que pueden ejecutar código (ejecutables, scripts, Office, contenedores, LNK, ISO). Las imágenes y los documentos limpios no se envían.
+
+Los correos y páginas MHT adjuntos (`.eml`, `.mht`, `.mhtml`, o un archivo que empieza con cabeceras RFC 822) se tratan como formato `mime_message`:
+
+- La ingesta decodifica sus partes de texto y HTML, sin renderizarlas, y suma sus enlaces a `extracted/urls.json` con el origen `attachment:<nombre>:...`. Así la etapa `url_analysis` queda `pending` y el agente no tiene que decodificar la URL a mano.
+- La fila del adjunto en `attachments.json` lleva un resumen `embedded_message` (partes, adjuntos internos, número de URLs).
+- `static_scan.py` escanea el HTML interno como marcado. Un formulario, un script, una redirección o un adjunto interno de tipo activo dan riesgo `high` y se escalan a REMnux. Si solo hay enlaces, el riesgo es `review` y queda para `url-analysis`.
+- Los expedientes creados antes de este cambio no se reprocesan solos. `static_scan.py` sí puede volver a escanearlos, pero su `urls.json` no cambia.
 
 Hay tres modos de envío:
 
@@ -357,8 +384,15 @@ Consulta un expediente con `.venv/bin/python engine/case_cli.py CASE-...`.
 | `--sin-caso` | Omite la columna `Caso` (ID del expediente), que se incluye por defecto. `--incluir-caso` sigue aceptándose pero ya no hace falta |
 | `--incluir-campana` | Añade la columna con el ID de campaña |
 | `--estricto` | Devuelve código 1 si hay `state.json` o `findings.json` mal formados, o casos `phishing`, `malware` o `fraud` sin campaña |
+| `--ref` | Carpeta(s) donde buscar el caso principal y el nombre de cada campaña aunque estén fuera de la ruta, p. ej. `--ref cases` (repetible) |
 | `--titulo` | Título del informe Markdown |
 | `--output` | Archivo de salida; sin esta opción, imprime en consola |
+
+El caso principal de cada campaña sale de un caso de la ruta con `role: primary`. Si no hay ninguno, sale de la carpeta `--ref`, y si tampoco aparece, del `primary_case` que declaran los miembros. Sin `--ref`, una campaña abierta en otro mes muestra el principal declarado, pero puede quedar sin nombre.
+
+```bat
+.venv\Scripts\python engine\case_report.py cases\2026\12 --ref cases --incluir-campana --output storage\resumen-diciembre.md
+```
 
 Si algún expediente tiene campaña, el informe añade una sección con cada campaña, su caso principal, el número de correos y su reparto por veredicto. La campaña se lee de `analysis/findings.json`, que debe incluir este bloque:
 
@@ -400,9 +434,27 @@ Estos tres scripts evitan editar a mano los JSON de los expedientes y sacar a ma
 .venv\Scripts\python engine\case_set.py campana-renumerar --raiz cases\2026\10 --mapa CMP-202610-03=CMP-202610-01 --texto
 .venv\Scripts\python engine\case_set.py campana-fusionar --raiz cases\2026\10 --desde CMP-202610-53 CMP-202610-55 --hacia CMP-202610-10 --principal b0baa212 --nombre "Falso aviso legal" --relacionada CMP-202611-01
 
-:: Validar vocabulario, coherencia state/findings y bloque campaign de todos los casos
-.venv\Scripts\python engine\case_set.py validar --raiz cases\2026\11 --estricto
+:: Cerrar con la hora real las etapas que el agente dejó abiertas (primero sin --aplicar)
+.venv\Scripts\python engine\case_set.py cerrar --raiz cases\2026\12
+.venv\Scripts\python engine\case_set.py cerrar 8f28bd2d --completar ioc_analysis --aplicar
+
+:: Validar vocabulario, coherencia, etapas, esquema de hallazgos y campañas (sugerencias buscadas en --ref)
+.venv\Scripts\python engine\case_set.py validar --raiz cases\2026\12 --ref cases\2026 --estricto
 ```
+
+`cerrar` existe porque el agente no tiene reloj ni shell. Los sub-agentes dejaban casos finalizados con etapas en `pending`, o ponían horas inventadas. El comando solo actúa sobre casos con veredicto: con un CASE-ID en `pending` da error, y en modo masivo los omite. Para cada caso:
+
+- Cierra las etapas en `pending` o `running`. `triage` y `report` quedan `completed`, y `report` exige `report/final-report.md`. El resto queda `skipped`, con una nota que dice que no consta resultado propio. Con `--completar ETAPA` esa etapa queda `completed`.
+- Usa la hora real del sistema. Sustituye las notas por defecto de la ingesta ("Pendiente ...") y conserva las del agente.
+- Rellena el `completed_utc` ausente de etapas ya completadas con su `updated_utc`, y el `created_utc` ausente de los hallazgos con la última escritura del agente (`finalized_utc` o `updated_utc`). Las dos fechas son aproximadas y así lo indica la nota.
+- Marca `finalized: true` y es idempotente.
+
+`validar` comprueba además:
+
+- Casos finalizados con etapas abiertas.
+- Etapas `completed` sin `completed_utc`.
+- Hallazgos sin `id`, `title`, `observation`, `interpretation` o `created_utc`, el esquema de la Skill `evidence-reporting`.
+- Casos `phishing`, `malware` o `fraud` sin campaña. Si `campaign_match.py` encuentra una campaña con puntaje alto (10 o más) en `--ref`, el aviso la incluye junto con su caso principal y la evidencia.
 
 `campana-renumerar` guarda el ID anterior en `legacy_id` y no reprocesa casos que ya lo tienen (usa `--forzar` para ignorarlo). Con `--texto` reemplaza también las menciones de IDs en `findings.json`, `state.json` e informe. Ejecútalo primero sin `--aplicar`.
 
