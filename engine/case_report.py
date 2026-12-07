@@ -14,6 +14,7 @@ Ejemplos:
   case_report.py cases --desde 2026-11-01 --hasta 2026-11-30 --output storage\\resumen-noviembre.md
   case_report.py cases\\2026\\11 --formato tsv --sin-caso   (la columna Caso se incluye por defecto)
   case_report.py cases\\2026\\11 --incluir-campana --estricto
+  case_report.py cases\\2026\\12 --ref cases     (caso principal y nombre de campañas abiertas en otro mes)
 """
 from __future__ import annotations
 
@@ -71,14 +72,15 @@ def find_case_dirs(root: Path) -> list[Path]:
                    if not any(part.startswith(".") for part in p.parent.relative_to(root).parts)})
 
 
-def _campaign(findings: dict) -> tuple[str, str, str]:
-    """(id, nombre, rol) desde findings.json. Admite el bloque normalizado o un texto heredado."""
+def _campaign(findings: dict) -> tuple[str, str, str, str]:
+    """(id, nombre, rol, caso principal declarado) desde findings.json. Admite el bloque o un texto heredado."""
     value = findings.get("campaign")
     if isinstance(value, dict):
-        return _clean(value.get("id")), _clean(value.get("name")), _clean(value.get("role")).lower()
+        return (_clean(value.get("id")), _clean(value.get("name")), _clean(value.get("role")).lower(),
+                _clean(value.get("primary_case")))
     if isinstance(value, str):
-        return _clean(value), "", ""
-    return "", "", ""
+        return _clean(value), "", "", ""
+    return "", "", "", ""
 
 
 def load_row(case_dir: Path) -> dict:
@@ -88,7 +90,7 @@ def load_row(case_dir: Path) -> dict:
     findings_path = case_dir / "analysis" / "findings.json"
     findings, findings_bad = _read_json_checked(findings_path)
     _, state_bad = _read_json_checked(state_path)
-    camp_id, camp_name, camp_role = _campaign(findings)
+    camp_id, camp_name, camp_role, camp_primary = _campaign(findings)
     raw_date = _clean(summary.get("date"))
     return {
         "case_id": _clean(summary.get("case_id")) or case_dir.name,
@@ -100,6 +102,7 @@ def load_row(case_dir: Path) -> dict:
         "campaign": camp_id,
         "campaign_name": camp_name,
         "campaign_role": camp_role,
+        "campaign_primary": camp_primary,
         "invalid_json": [p.name for p, bad in ((state_path, state_bad), (findings_path, findings_bad)) if bad],
     }
 
@@ -128,9 +131,38 @@ def count_verdicts(rows: list[dict]) -> list[tuple[str, int]]:
     return ordered
 
 
-def count_campaigns(rows: list[dict]) -> list[dict]:
-    """Campañas con su nombre, caso principal (si consta) y correos por veredicto, ordenadas por ID."""
+def campaign_reference(roots: list[Path]) -> dict[str, dict]:
+    """Por campaña: caso principal (role primary) y nombre, buscados en las carpetas de referencia."""
+    ref: dict[str, dict] = {}
+    seen = set()
+    for root in roots:
+        for case_dir in find_case_dirs(root):
+            key = case_dir.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            findings, _ = _read_json_checked(case_dir / "analysis" / "findings.json")
+            camp_id, name, role, _ = _campaign(findings)
+            if not camp_id:
+                continue
+            entry = ref.setdefault(camp_id, {"primary": "", "name": ""})
+            if role == "primary":
+                entry["primary"] = case_dir.name
+                entry["name"] = name or entry["name"]
+            elif name and not entry["name"]:
+                entry["name"] = name
+    return ref
+
+
+def count_campaigns(rows: list[dict], reference: dict[str, dict] | None = None) -> list[dict]:
+    """Campañas con su nombre, caso principal y correos por veredicto, ordenadas por ID.
+
+    El caso principal sale, por orden: de un caso de la ruta con role primary, de la carpeta de
+    referencia (--ref) y del primary_case que declaran los miembros. Si no consta, queda vacío.
+    """
+    reference = reference or {}
     groups: dict[str, dict] = {}
+    declared: dict[str, Counter] = {}
     for row in rows:
         if not row["campaign"]:
             continue
@@ -139,8 +171,15 @@ def count_campaigns(rows: list[dict]) -> list[dict]:
         group["name"] = group["name"] or row["campaign_name"]
         if row["campaign_role"] == "primary":
             group["primary"] = row["case_id"]
+        elif row.get("campaign_primary"):
+            declared.setdefault(row["campaign"], Counter())[row["campaign_primary"]] += 1
         group["total"] += 1
         group["verdicts"][row["verdict"]] += 1
+    for cid, group in groups.items():
+        ref = reference.get(cid, {})
+        group["name"] = group["name"] or ref.get("name", "")
+        if not group["primary"]:
+            group["primary"] = ref.get("primary") or (declared[cid].most_common(1)[0][0] if cid in declared else "")
     return [groups[k] for k in sorted(groups)]
 
 
@@ -182,7 +221,7 @@ def quality_issues(rows: list[dict]) -> dict:
 
 
 def render_markdown(rows: list[dict], root: Path, include_case: bool = True, title: str | None = None,
-                    include_campaign: bool = False) -> str:
+                    include_campaign: bool = False, reference: dict[str, dict] | None = None) -> str:
     counts = count_verdicts(rows)
     total = len(rows)
     out = [f"# {title or 'Resumen de correos revisados'}", "",
@@ -194,7 +233,7 @@ def render_markdown(rows: list[dict], root: Path, include_case: bool = True, tit
     if undated:
         out += ["", f"{undated} correo(s) sin fecha válida en summary.json, listados al final."]
 
-    campaigns = count_campaigns(rows)
+    campaigns = count_campaigns(rows, reference)
     if campaigns:
         out += ["", "## Campañas", "", f"**Campañas registradas:** {len(campaigns)}", "",
                 "| Campaña | Nombre | Caso principal | Correos | Veredictos |", "|---|---|---|---:|---|"]
@@ -219,7 +258,7 @@ def render_markdown(rows: list[dict], root: Path, include_case: bool = True, tit
 
 
 def render_delimited(rows: list[dict], delimiter: str, include_case: bool = True,
-                     include_campaign: bool = False) -> str:
+                     include_campaign: bool = False, reference: dict[str, dict] | None = None) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
     writer.writerow(_columns(include_campaign, include_case))
@@ -229,7 +268,7 @@ def render_delimited(rows: list[dict], delimiter: str, include_case: bool = True
     writer.writerow(["Total", len(rows)])
     for verdict, n in count_verdicts(rows):
         writer.writerow([verdict, n])
-    campaigns = count_campaigns(rows)
+    campaigns = count_campaigns(rows, reference)
     if campaigns:
         writer.writerow([])
         writer.writerow(["Campaña", "Nombre", "Caso principal", "Correos", "Veredictos"])
@@ -261,6 +300,9 @@ def main(argv=None) -> int:
                         help="Añade la columna con el ID de campaña (findings.json → campaign.id)")
     parser.add_argument("--estricto", action="store_true",
                         help="Termina con código 1 si hay JSON inválidos o casos maliciosos sin campaña")
+    parser.add_argument("--ref", type=Path, action="append",
+                        help="Carpeta(s) donde buscar el caso principal y el nombre de cada campaña, aunque queden "
+                             "fuera de la ruta (p. ej. cases); repetible")
     parser.add_argument("--titulo", help="Título del informe Markdown")
     parser.add_argument("--output", type=Path, help="Archivo de salida (UTF-8); por defecto, la consola")
     args = parser.parse_args(argv)
@@ -274,11 +316,12 @@ def main(argv=None) -> int:
 
     rows = collect(args.ruta, desde, hasta)
     include_case = not args.sin_caso
+    reference = campaign_reference(args.ref) if args.ref else None
     if args.formato == "md":
-        text = render_markdown(rows, args.ruta, include_case, args.titulo, args.incluir_campana)
+        text = render_markdown(rows, args.ruta, include_case, args.titulo, args.incluir_campana, reference)
     else:
         text = render_delimited(rows, "\t" if args.formato == "tsv" else ",", include_case,
-                                args.incluir_campana)
+                                args.incluir_campana, reference)
     issues = quality_issues(rows)
     for case_id, files in issues["invalid_json"]:
         print(f"AVISO {case_id}: JSON inválido ({files})", file=sys.stderr)
