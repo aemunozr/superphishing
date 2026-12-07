@@ -13,6 +13,9 @@ Soporta SVG/HTML/XML como texto: scripts, manejadores de eventos, redirecciones,
 decodificación base64 (atob), iframes, formularios y URLs externas. Nunca renderiza
 ni ejecuta el contenido.
 
+Soporta correos y páginas MHT adjuntos (.eml, .mht, .mhtml o cabeceras RFC 822): decodifica
+sus partes, escanea el HTML como marcado y marca los adjuntos internos de tipo activo.
+
 Los tipos que pueden llevar contenido activo y no tienen escáner local (ejecutables,
 scripts, Office, contenedores, accesos directos) se marcan para escalar a REMnux.
 """
@@ -28,9 +31,9 @@ import sys
 import zlib
 from pathlib import Path
 
-from common import sha256_bytes, write_json
+from common import is_mime_message, mime_message_parts, sha256_bytes, write_json
 
-SCAN_VERSION = "1.1"
+SCAN_VERSION = "1.2"
 MAX_FILE_BYTES = 30 * 1024 * 1024
 MAX_STREAM_OUT = 8 * 1024 * 1024        # por stream descomprimido
 MAX_TOTAL_OUT = 64 * 1024 * 1024        # total descomprimido por archivo
@@ -205,12 +208,50 @@ def scan_pdf(data: bytes) -> dict:
     }
 
 
-def scan_bytes(data: bytes, magic_type: str | None) -> dict:
+def scan_bytes(data: bytes, magic_type: str | None, filename: str = "") -> dict:
     if magic_type == "pdf" or data.startswith(b"%PDF-"):
         return {"status": "scanned", **scan_pdf(data)}
+    if magic_type in (None, "unknown") and is_mime_message(data, filename):
+        return {"status": "scanned", **scan_message(data)}
     if magic_type in (None, "unknown") and is_markup(data):
         return {"status": "scanned", **scan_markup(data)}
     return {"status": "not_supported"}
+
+
+def scan_message(data: bytes) -> dict:
+    """Correo o página MHT adjunta: escanea sus partes HTML como marcado y revisa sus adjuntos internos.
+
+    Un HTML con formulario, script o redirección, o un adjunto interno de tipo activo, da riesgo high
+    (se escala a REMnux). Los enlaces quedan en "uris"; la ingesta ya los suma a urls.json.
+    """
+    parts = mime_message_parts(data)
+    flags: list[str] = []
+    uris: list[str] = []
+    decoded: list[str] = []
+
+    def add_uri(value: str) -> None:
+        value = value.rstrip(".,;")
+        if value not in uris and not value.startswith(NAMESPACE_PREFIXES) and len(uris) < MAX_URIS:
+            uris.append(value)
+
+    for html_text in parts["html"]:
+        result = scan_markup(html_text.encode("utf-8", "replace"))
+        flags += [f for f in result["flags"] if f not in flags]
+        decoded += [d for d in result["decoded_base64"] if d not in decoded]
+        for uri in result["uris"]:
+            add_uri(uri)
+    for text in parts["text"]:
+        for uri in MARKUP_URL_RE.findall(text):
+            add_uri(uri)
+    active = [a["name"] for a in parts["attachments"] if a["name"] and _is_active_type({"original_name": a["name"]})]
+    if active:
+        flags.append("active_attachment")
+    risk = "high" if flags else "review" if uris else "low"
+    return {"format": "mime_message", "risk": risk, "flags": flags,
+            "review": ["external_links"] if uris else [], "uris": uris, "decoded_base64": decoded[:MAX_URIS],
+            "html_parts": len(parts["html"]), "text_parts": len(parts["text"]),
+            "attachments": parts["attachments"][:20], "active_attachments": active,
+            "truncated": parts["truncated"], "size": len(data)}
 
 
 def is_markup(data: bytes) -> bool:
@@ -326,7 +367,8 @@ def scan_case(case_dir: Path, msg_loader=msg_attachment_bytes) -> dict:
             results.append({**base, "status": "unverifiable", "integrity": integrity,
                             "detail": msg_problem or "adjunto no recuperable con hash coincidente"})
             continue
-        result = {**base, "integrity": integrity, "origin": origin, **scan_bytes(data, row.get("magic_type"))}
+        result = {**base, "integrity": integrity, "origin": origin,
+                  **scan_bytes(data, row.get("magic_type"), str(row.get("original_name") or stored))}
         if result.get("status") == "not_supported" and _is_active_type(row):
             # Sin escáner local pero con posible contenido activo: lo resuelve REMnux, no se da por limpio.
             result.update({"escalate": True, "reason": "tipo con posible contenido activo sin escáner local"})

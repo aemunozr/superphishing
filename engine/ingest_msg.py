@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from email import policy
@@ -18,8 +19,8 @@ from email.parser import BytesParser
 from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 
-from common import (extract_domains, extract_html_evidence, extract_ips, extract_urls,
-                    parse_raw_headers, safe_name, sha256_bytes, sha256_file,
+from common import (extract_domains, extract_html_evidence, extract_ips, extract_urls, is_mime_message,
+                    mime_message_parts, parse_raw_headers, safe_name, sha256_bytes, sha256_file,
                     sniff_file_type, write_json)
 from case_store import create_case, get_case_by_hash
 from static_scan import compact as compact_static_scan, scan_case
@@ -56,6 +57,25 @@ def as_text(value) -> str:
                 continue
         return value.decode("utf-8", "replace")
     return str(value)
+
+
+RENAME_RETRIES = 5
+
+
+def publish_case_dir(stage_case: Path, final_case: Path, sleep=time.sleep) -> None:
+    """Renombra el directorio temporal al definitivo.
+
+    En Windows el antivirus o el indexador pueden tener abierto un archivo recién escrito y el
+    renombrado falla con WinError 5 (PermissionError) durante un instante: se reintenta con espera.
+    """
+    for attempt in range(RENAME_RETRIES):
+        try:
+            stage_case.replace(final_case)
+            return
+        except PermissionError:
+            if attempt == RENAME_RETRIES - 1:
+                raise
+            sleep(0.5 * (attempt + 1))
 
 
 def atomic_copy(source: Path, target: Path) -> None:
@@ -265,6 +285,39 @@ def extract_body_from_eml(eml_path: Path) -> tuple[dict, dict, str]:
     return normalized_headers, {"text": text_content, "html": html_content}, parsed.get("Message-ID", "") or ""
 
 
+def attachment_message_urls(attachment_dir: Path, row: dict) -> list[dict]:
+    """URLs de un adjunto que es a su vez un correo o una página MHT (.eml, .mht, message/rfc822).
+
+    Lee la copia en disco solo si su SHA-256 coincide con el de la extracción; decodifica las partes
+    de texto y HTML sin renderizarlas. Deja en la fila del adjunto un resumen ("embedded_message").
+    """
+    stored = row.get("stored_name")
+    if not stored or row.get("status") != "extracted":
+        return []
+    try:
+        data = (attachment_dir / stored).read_bytes()
+    except OSError:
+        return []
+    if row.get("sha256") and sha256_bytes(data) != row["sha256"]:
+        return []
+    if not is_mime_message(data, str(row.get("original_name") or stored)):
+        return []
+    parts = mime_message_parts(data)
+    label = f"attachment:{safe_name(str(row.get('original_name') or stored))}"
+    rows: list[dict] = []
+    for text in parts["text"]:
+        rows.extend(extract_urls(text, f"{label}:text"))
+    for html_text in parts["html"]:
+        rows.extend(extract_urls(html_text, f"{label}:html"))
+        links, _ = extract_html_evidence(html_text)
+        for link in links:
+            rows.extend(extract_urls(link["value"], f"{label}:{link['source']}"))
+    row["embedded_message"] = {"text_parts": len(parts["text"]), "html_parts": len(parts["html"]),
+                               "attachments": parts["attachments"][:20], "truncated": parts["truncated"],
+                               "urls": len({str(r.get("normalized_for_parsing", "")).casefold() for r in rows})}
+    return rows
+
+
 def merge_iocs(rows: list[dict], key_field: str) -> list[dict]:
     merged = {}
     for row in rows:
@@ -373,6 +426,9 @@ def process_case(source: Path, case_id: str | None, output: Path, db_path: Path,
         for name, values in normalized_headers.items():
             for value in values:
                 url_rows.extend(extract_urls(str(value), f"normalized_header:{name}"))
+        # Correos y páginas MHT adjuntos: sus enlaces cuentan como URLs del caso (origen attachment:<nombre>).
+        for attachment_row in conversion["attachments"]:
+            url_rows.extend(attachment_message_urls(stage_case / "attachments", attachment_row))
         urls = merge_iocs(url_rows, "normalized_for_parsing")
         ip_rows = extract_ips(analysis_text, "message_body")
         for name, values in {**normalized_headers, **original_headers}.items():
@@ -488,7 +544,7 @@ def process_case(source: Path, case_id: str | None, output: Path, db_path: Path,
             "schema_version": "1.0", "case_id": chosen_id, "findings": []
         })
         (stage_case / "READY").write_text("ingestion and extraction complete\n", encoding="utf-8")
-        stage_case.replace(final_case)
+        publish_case_dir(stage_case, final_case)
         try:
             create_case(db_path, {
                 "case_id": chosen_id, "case_path": str(final_case), "source_sha256": original_hash,

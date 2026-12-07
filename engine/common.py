@@ -186,6 +186,66 @@ def sniff_file_type(data: bytes, filename: str = "") -> dict:
     return {"magic_type": "unknown", "mime_detected": guessed or "application/octet-stream", "extension_mismatch_possible": False}
 
 
+MIME_MESSAGE_EXTENSIONS = (".eml", ".mht", ".mhtml")
+MIME_HEADER_RE = re.compile(rb"(?im)^(mime-version|content-type|from|subject|received|date|message-id)\s*:")
+MAX_MIME_PARTS = 200
+
+
+def is_mime_message(data: bytes, filename: str = "") -> bool:
+    """Correo o página MHT adjunta (message/rfc822, multipart/related).
+
+    Por extensión .eml/.mht/.mhtml, o por contenido: el archivo empieza con cabeceras RFC 822 y declara
+    MIME-Version o Content-Type en sus primeros 4 KB. Los binarios con firma conocida no cuentan.
+    """
+    if filename.lower().endswith(MIME_MESSAGE_EXTENSIONS):
+        return True
+    head = data[:4096].lstrip(b"\xef\xbb\xbf\r\n")
+    if sniff_file_type(head[:32])["magic_type"] != "unknown":
+        return False
+    first = head.split(b"\n", 1)[0]
+    if not MIME_HEADER_RE.match(first):
+        return False
+    names = {m.group(1).lower() for m in MIME_HEADER_RE.finditer(head)}
+    return bool(names & {b"mime-version", b"content-type"})
+
+
+def mime_message_parts(data: bytes) -> dict:
+    """Partes de un correo/MHT adjunto, decodificadas (base64, quoted-printable). No ejecuta ni renderiza.
+
+    Devuelve {"text": [...], "html": [...], "attachments": [{name, content_type, size, sha256}],
+    "truncated": bool}. Recorre también los message/rfc822 anidados.
+    """
+    out = {"text": [], "html": [], "attachments": [], "truncated": False}
+    try:
+        parsed = BytesParser(policy=policy.default).parsebytes(data)
+    except Exception:
+        return out
+    for index, part in enumerate(parsed.walk()):
+        if index >= MAX_MIME_PARTS:
+            out["truncated"] = True
+            break
+        if part.is_multipart():
+            continue
+        content_type = part.get_content_type()
+        filename = part.get_filename()
+        try:
+            payload = part.get_payload(decode=True) or b""
+        except Exception:
+            payload = b""
+        if filename or content_type not in ("text/plain", "text/html"):
+            if filename or payload:
+                out["attachments"].append({"name": str(filename or ""), "content_type": content_type,
+                                           "size": len(payload), "sha256": sha256_bytes(payload)})
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            text = payload.decode(charset, "replace")
+        except LookupError:
+            text = payload.decode("utf-8", "replace")
+        out["html" if content_type == "text/html" else "text"].append(text)
+    return out
+
+
 def parse_raw_headers(raw_headers: str) -> dict[str, list[str]]:
     if not raw_headers.strip():
         return {}
