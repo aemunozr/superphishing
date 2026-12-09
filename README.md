@@ -120,7 +120,7 @@ flowchart TD
         CP -->|sí, duplicado de plantilla| AB["Cierre abreviado<br/>solo diferencias +<br/>referencia al caso principal"]
         CP -->|no| I[email-analysis<br/>SPF/DKIM/DMARC, Received]
         CP -->|hay URLs| J["url-analysis<br/>sintáctico + probe REMnux<br/>solo phishing o suspicious"]
-        CP -->|IOCs relevantes| K["threat-intelligence<br/>reputation.json → Darknet → GTI<br/>omite fuentes de mcp-status"]
+        CP -->|IOCs relevantes| K["threat-intelligence<br/>reputation.json → GTI<br/>omite fuentes de mcp-status"]
         CP -->|adjuntos marcados<br/>como riesgo en static_scan| L["static-analysis<br/>REMnux sobre mcp_path<br/>de remnux_stage.json"]
         J -->|salto descargable| L
         K -->|veredicto phishing/fraud/malware<br/>e IOC de red confirmados| O[exposure-hunting<br/>CrowdStrike Falcon, solo lectura,<br/>una vez por campaña]
@@ -182,7 +182,7 @@ Las URLs nunca se abren desde la estación ni la red corporativa. La única exce
 
 | Power | Servidores | Skill especializada |
 |---|---|---|
-| `threat-intelligence` | Darknet + GTI agentic | `ioc-correlation` |
+| `threat-intelligence` | GTI agentic (+ Robin) | `ioc-correlation` |
 | `static-analysis` | REMnux + REMnux Docs (también ejecuta el probe de redirecciones) | `file-analysis` |
 | `reverse-engineering` | Ghidra + Radare2 | `reverse-engineering` |
 | `dynamic-analysis` | x64dbg | `dynamic-analysis` |

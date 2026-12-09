@@ -66,7 +66,7 @@ flowchart TD
 
 | Power | Skill | MCP incluidos |
 |---|---|---|
-| `threat-intelligence` | `ioc-correlation` | Darknet, GTI agentic |
+| `threat-intelligence` | `ioc-correlation` | GTI agentic, Robin |
 | `static-analysis` | `file-analysis` | REMnux, REMnux Docs |
 | `reverse-engineering` | `reverse-engineering` | Ghidra, Radare2 |
 | `dynamic-analysis` | `dynamic-analysis` | x64dbg |
