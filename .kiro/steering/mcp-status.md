@@ -10,8 +10,8 @@ Revisado el 2026-12-07. Si una fuente de esta lista vuelve a funcionar, actualiz
 No las consultes; registra la limitación en el informe y sigue:
 
 - `exposure-hunting` → `cisco-secure-access`: el servidor no expone herramientas.
-- `exposure-hunting` → `cisco-email` (SMA): `get_cluster_health` da `404` (rutas `/version` y las del ESA no existen en esta versión); ignóralo. Message Tracking (`search_message_tracking`) funciona, solo lectura, verificado el 2026-12-08.
-  - Pasa siempre `startDate` y `endDate` en ISO8601 con segundos `00` (ej. `2026-12-08T00:00:00.000Z`). Las fechas por defecto del servidor llevan segundos distintos de 0 y la API responde `404`.
+- `exposure-hunting` → `cisco-email` (SMA): funciona, solo lectura. `get_cluster_health` y `find_phishing_campaign_impact` verificados el 2026-12-09 tras el commit `3d9f565` (fechas por defecto corregidas).
+  - En `get_cluster_health`, el SMA es fiable. Las sondas del ESA devuelven `404` y no indican fallo; `reachable` solo significa que el equipo responde.
 
 Funcionan:
 
