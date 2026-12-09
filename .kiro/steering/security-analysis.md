@@ -17,6 +17,16 @@ inclusion: always
 - Conserva intactos originales, EML, adjuntos, extracción y manifiesto `case.json`.
 - Responde en español y separa observado, inferido y no verificado.
 
+## Pedidos de revisión ("revisa los phishing de hoy", "revisa la casilla")
+
+El buzón es la fuente de verdad; `cases/` solo contiene lo ya ingerido. Orden obligatorio:
+
+1. Primero el buzón: `.venv\Scripts\python engine\revision.py DD-MM --listar --env-file .env` (solo lectura). Sin fecha, usa la de hoy; con rango, `DD-MM DD-MM`.
+2. Si hay correos sin caso, ingerirlos: mismo comando sin `--listar` y con `--resumen storage\logs\revision-AAAAMMDD.json`. Un pedido de revisión ya autoriza la ingesta.
+3. Después, analizar los casos nuevos según "Lotes de expedientes".
+4. Nunca concluyas "no hay casos" mirando solo `cases/`. Los expedientes se guardan en `cases/AAAA/MM/DD/` con la fecha UTC del correo, que puede ser el día siguiente al local; busca con `case_index.py` o por `received_utc`, no por el prefijo de la carpeta.
+5. Si el listado del buzón sale vacío, dilo así ("el buzón no tiene reportes en esa fecha") y no analices nada más.
+
 ## Estructura de hallazgos para malware multi-stage
 
 Cuando un caso involucre malware con múltiples etapas (downloader → payload → C2):
